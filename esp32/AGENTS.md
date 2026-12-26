@@ -699,7 +699,7 @@ up" home). The StopWatch is an exception:
 its dedicated microphone, speaker/mute and power rim icons stay visible before
 pairing as well, identifying its three physical controls.
 
-A held talk key talks from a dark panel too: the press wakes the screen and, still held 250 ms after the press (`HOLD_MS`, every path: a voice note, a BLE client's turn, push-to-talk in the StopWatch's realtime voice call), starts the turn as on a lit screen; a shorter press only wakes. The threshold counts from the press (`muse_input_event_t.at_us`), so resting codecs that take a while to open never eat it.
+A held talk key talks from a dark panel too: the press wakes the screen and, still held 250 ms after the press (`HOLD_MS`, every path: a voice note, a BLE client's turn, push-to-talk in the StopWatch's realtime voice call), starts the turn as on a lit screen; a shorter press only wakes. The threshold counts from the press (`muse_input_event_t.at_us`), so resting codecs that take a while to open never eat it; on a board whose debounce reports a release late (`muse_board_t.release_lag_ms`, the AI Passport), from as much after the press, so a tap stays a tap.
 
 Talking: on a board with a talk button and
 the home's hold region (StopWatch talk key, ESP-Mosaico AI, Watcher wheel

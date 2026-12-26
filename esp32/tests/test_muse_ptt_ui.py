@@ -46,6 +46,26 @@ LINK_GC = ['-Wl,-dead_strip'] if DARWIN else ['-Wl,--gc-sections']
 NO_PIE = [] if DARWIN else ['-no-pie']
 
 
+def passport_keys():
+    """The AI Passport's button ladder as board_ai_passport.c reads it: its windows and debounce, its key state, its
+    poll_buttons (as passport_poll_buttons) and its board's key timing fields (PASSPORT_KEY_FIELDS), over the
+    harness's button_mv(). Taken whole from the board file, so the voice harness runs the board's own key code."""
+    passport = (MUSE / 'boards/board_ai_passport.c').read_text()
+
+    def between(start, end):
+        i = passport.index(start)
+        return passport[i:passport.index(end, i)]
+
+    fields = re.findall(r'^\s*(\.release_lag_ms = [^,\n]*),', passport, re.M)
+    return ('\n'.join(re.findall(r'^#define BTN_\w+\b.*', passport, re.M)) + '\n'
+            + between('typedef enum { KEY_NONE', '\n') + '\n'
+            + '\n'.join(re.findall(r'^static (?:btn_key_t|uint8_t) s_keys?\w*\b.*', passport, re.M)) + '\n'
+            + between('static btn_key_t key_at(int mv)', '\nstatic btn_key_t read_key(void)')
+            + between('static unsigned key_edges(', '\nstatic esp_err_t gauge_read(').replace(
+                'static unsigned poll_buttons(void)', 'static unsigned passport_poll_buttons(void)', 1)
+            + '#define PASSPORT_KEY_FIELDS ' + ' '.join(f + ',' for f in fields) + '\n')
+
+
 class StopWatchPTT(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -118,6 +138,8 @@ class StopWatchPTT(unittest.TestCase):
             # The tick's body may sit in its own function (timed under CONFIG_MUSE_PERF).
             body = function('frame_tick_body') if 'static void frame_tick_body(' in ui else ''
             (stage / 'muse_ptt_frame.inc').write_text(body + function('frame_tick'))
+            if board == 2:
+                (stage / 'muse_ptt_passport.inc').write_text(passport_keys())
             kinds = (('voice',) if ble or board == 6 else ('input',) if board == 5
                      else ('voice', 'input', 'settings', 'frame'))
             for kind in kinds:
@@ -1135,6 +1157,15 @@ int main(void)
         # timeout and talk key into the voice task (360).
         self.run_case('voice', 360, board=0)
         self.run_case('voice_headless', 360, board=0)
+
+    def test_the_ai_passports_debounce_never_turns_a_tap_into_a_note(self):
+        # The AI Passport's OK through its own poll_buttons, polled every 10 ms through the input task's own poll and
+        # talk key, into the voice task (370-373): its debounce holds a held key down through a break in its contact,
+        # yet a press measures as long as it was held, so 220 and 240 ms taps stay taps, a 250 ms press talks, and a
+        # 400 ms hold with a 70 ms break in its contact is one press and one note.
+        for scenario in (370, 371, 372, 373):
+            with self.subTest(scenario=scenario):
+                self.run_case('voice', scenario, board=2, realtime=0)
 
     def test_the_watchers_wheel_tap_starts_a_call(self):
         # The Watcher's wheel posts its press only once held 300 ms (a click sleeps). With live calls, letting go

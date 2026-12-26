@@ -266,6 +266,13 @@ typedef struct {
     /* Called every 10 ms from the input task (50 ms while the display is
      * paused, unless wait_buttons is set); returns MUSE_BTN_* edges. */
     unsigned (*poll_buttons)(void);
+    /* How much later than its press poll_buttons reports a release: a debounce
+     * that holds a held key down through a break in its contact takes this long
+     * more to let it go (the AI Passport's ladder: 80 ms to let go, 20 ms to
+     * press). The talk key's own press then counts its hold from that much
+     * after its edge (muse_input_event_t.at_us), so its release, seen as late,
+     * ends a press as long as it was held: a tap stays a tap. 0: as soon. */
+    uint16_t release_lag_ms;
     /* Optional capacitive edges and gestures, polled separately from keys. */
     bool (*poll_capacitive_touch)(muse_capacitive_frame_t *frame);
     /* Display paused: returns once a button changes (waking the chip from

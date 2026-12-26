@@ -2566,6 +2566,7 @@ static void passport_reset(void) {
     reset();
     board.poll_buttons = passport_poll;
     s_aux_down = false; ap_mv = 3300;
+    s_key = s_key_seen = KEY_NONE; s_key_count = s_keys_lost = 0;   /* no key held over from the case before */
     aux_run(0, 50);
 }
 static unsigned passport_polls(int n) {
@@ -2665,6 +2666,50 @@ static void passport_masked(void) {
     prompt(1000);
     aux_run(1000, 1100);
     ap_mv = 300; aux_run(1100, 1200);              /* DOWN pressed after the prompt, under OK */
+    assert(confirms == 1 && !pending);
+}
+
+/* The AI Passport's key held while its contact breaks for up to 70 ms: the node rises through the windows above the
+ * key's to no key and back. It stays that one press: no release, no press of a key above it, and no up for the pairing
+ * prompt. Let go for longer it's released, and two quick taps (up 90 ms between them) stay two. */
+static void passport_contact_break(void) {
+    static const int below[] = { 0, 300 };         /* UP and DOWN: OK's window is above both */
+    for (int k = 0; k < 2; k++) {
+        for (int polls = 1; polls <= 7; polls++) {
+            passport_reset();
+            ap_mv = below[k];
+            assert(passport_polls(3) & (k ? MUSE_BTN_AUX_PRESS : MUSE_BTN_UP));
+            ap_mv = 1000;                          /* the break dwells in OK's window */
+            assert(!passport_polls(polls));
+            ap_mv = below[k];
+            assert(!passport_polls(20));
+        }
+    }
+    passport_reset();
+    ap_mv = 595;                                   /* OK: talk, held */
+    assert(passport_polls(3) & MUSE_BTN_TALK_PRESS);
+    for (int i = 0; i < 3; i++) {                  /* breaks add up to more than a release takes: each is its own */
+        ap_mv = 3300; assert(!passport_polls(7));
+        ap_mv = 595; assert(!passport_polls(1));
+    }
+    ap_mv = 3300;
+    assert(!passport_polls(7));
+    assert(passport_polls(1) == MUSE_BTN_TALK_RELEASE);   /* let go: one release, 80 ms on */
+
+    passport_reset();
+    for (int i = 0; i < 2; i++) {                  /* two quick taps of DOWN */
+        ap_mv = 300; assert(passport_polls(5) == MUSE_BTN_AUX_PRESS);
+        ap_mv = 3300; assert(passport_polls(9) == MUSE_BTN_AUX_RELEASE);
+    }
+
+    passport_reset();
+    ap_mv = 300; aux_run(50, 1000);                /* DOWN held from before */
+    prompt(1000);
+    ap_mv = 3300; aux_run(1000, 1040);             /* its contact breaks after the prompt */
+    ap_mv = 300; aux_run(1040, 1200);
+    assert(!confirms && pending);
+    ap_mv = 3300; aux_run(1200, 1300);             /* let go, and pressed again */
+    ap_mv = 300; aux_run(1300, 1400);
     assert(confirms == 1 && !pending);
 }
 
@@ -3478,6 +3523,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "passport_keys")) passport_keys();
     else if (!strcmp(argv[1], "passport_masked")) passport_masked();
     else if (!strcmp(argv[1], "passport_second_outage")) passport_second_outage();
+    else if (!strcmp(argv[1], "passport_contact_break")) passport_contact_break();
     else return 2;
     return 0;
 }
@@ -5005,7 +5051,7 @@ class PairingFreshPress(unittest.TestCase):
             + block(sticky, "/* The digitizer counts rows from the bottom. */", "\n#if CONFIG_MUSE_STICKY_SD"))
         passport = (MUSE / "boards/board_ai_passport.c").read_text()
         code += AI_PASSPORT_FAKES
-        code += "\n".join(re.findall(r"^#define BTN_(?:UP_MAX_MV|DOWN_MAX_MV|OK_MAX_MV|STABLE)\b.*", passport, re.M))
+        code += "\n".join(re.findall(r"^#define BTN_(?:UP_MAX_MV|DOWN_MAX_MV|OK_MAX_MV|STABLE|HELD)\b.*", passport, re.M))
         code += "\n" + block(passport, "typedef enum { KEY_NONE", "\n")
         code += "\nstatic btn_key_t s_key, s_key_seen;\nstatic uint8_t s_key_count;\nstatic uint8_t s_keys_lost;\n"
         code += block(passport, "static btn_key_t key_at(int mv)", "\nstatic btn_key_t read_key(void)")
@@ -5381,6 +5427,9 @@ class PairingFreshPress(unittest.TestCase):
 
     def test_ai_passport_a_second_adc_outage_keeps_the_first_lost_press(self):
         self.run_case("passport_second_outage")
+
+    def test_ai_passport_held_key_whose_contact_breaks_stays_one_press(self):
+        self.run_case("passport_contact_break")
 
     def test_the_bench_confirms_in_a_release_build_too(self):
         self.run_case("bench", "muse_rel")

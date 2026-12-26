@@ -169,6 +169,8 @@ static uint32_t s_up_seq, s_aux_up_seq, s_enter_up_seq, s_escape_up_seq;
 /* The talk press being handled is a touch's (s_up_seq from the touch's own reads): it counts once the touch has been
  * read under the showing, never waiting for the keys' read (muse_link_touch_press). */
 static bool s_up_touch;
+/* This poll's own keys reported the talk key's press (the input task's poll_keys), not posted yet (post). */
+static bool s_key_talk_press;
 
 static bool talk_confirm_press(void)
 {
@@ -526,6 +528,14 @@ static void post(muse_ptt_t type, bool wake)
 {
     muse_input_event_t ev = { .type = type, .wake = wake, .epoch = muse_input_call_epoch(),
                               .at_us = s_post_at_us ? s_post_at_us : esp_timer_get_time() };
+    if (type == MUSE_PTT_DOWN && s_key_talk_press) {
+        /* The board key's own press, on a board that reports a release later than a press
+         * (muse_board_t.release_lag_ms): its hold counts from that much after its edge, so its release, seen as late,
+         * ends a press as long as it was held, and a tap stays a tap. A press with a time of its own (the wheel's, a
+         * pad's) and a touch's keep theirs. */
+        if (!s_post_at_us && !s_up_touch) ev.at_us += muse_board->release_lag_ms * 1000LL;
+        s_key_talk_press = false;
+    }
 #if CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS
     ev.touch = type == MUSE_PTT_DOWN && s_post_touch;
 #endif
@@ -2279,6 +2289,7 @@ static unsigned poll_keys(uint32_t up[PRESS_KEYS])
         own = poll_locked(up);
     }
     xSemaphoreGiveRecursive(s_poll_lock);
+    s_key_talk_press = own & MUSE_BTN_TALK_PRESS;
     return own;
 }
 

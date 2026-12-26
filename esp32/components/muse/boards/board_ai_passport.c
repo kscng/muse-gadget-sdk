@@ -93,6 +93,7 @@ static const char *TAG = "board";
 #define BTN_DOWN_MAX_MV 447
 #define BTN_OK_MAX_MV 1900
 #define BTN_STABLE 2               /* polls (10 ms each) a reading must hold */
+#define BTN_HELD 8                 /* ... to end a press, past a break in the held key's contact */
 
 typedef enum { KEY_NONE, KEY_UP, KEY_DOWN, KEY_OK } btn_key_t;
 
@@ -434,7 +435,11 @@ static unsigned key_edges(btn_key_t key, bool press)
     }
 }
 
-/* Only one button reads at a time; a change counts once it holds BTN_STABLE polls. A press reports where its key was
+/* Only one button reads at a time; a change counts once it holds BTN_STABLE polls, BTN_HELD while a key is down:
+ * a held key's contact can break for some ms, and the node then rises through the windows above the key's (longer
+ * would join quick taps). A dead ADC still ends a press at BTN_STABLE. The release is reported that much later than
+ * the press, so the talk press counts its hold from as much after its edge (muse_board_t.release_lag_ms): a press
+ * measures as long as it was held, and a tap stays a tap. A press reports where its key was
  * last seen up (muse_press_order.h): the pairing prompt's showing read before its last reading that found no key or a
  * key above it on the ladder, with another key or none debounced, so it begins at its debounced edge. A key below it
  * hides it (UP's 0 ohm reads UP whatever else is held, DOWN's 1k with OK's 2.2k still reads DOWN), so a reading of one
@@ -451,7 +456,7 @@ static unsigned poll_buttons(void)
         s_key_count = 0;
     }
     unsigned ev = 0;
-    if (now != s_key && ++s_key_count >= BTN_STABLE) {
+    if (now != s_key && ++s_key_count >= (s_key == KEY_NONE || mv < 0 ? BTN_STABLE : BTN_HELD)) {
         /* The key a dead ADC's reads ended, read again before it was read up: that lost press, no new one. */
         bool again = now != KEY_NONE && (s_keys_lost & 1u << now);
         ev = key_edges(s_key, false) | (again ? 0 : key_edges(now, true));
@@ -555,6 +560,7 @@ static const muse_board_t s_board = {
     .i2s_dma_frames = I2S_DMA_FRAMES,
     .mic_slot = 0,
     .poll_buttons = poll_buttons,
+    .release_lag_ms = (BTN_HELD - BTN_STABLE) * 10,   /* a release counts BTN_HELD polls, a press BTN_STABLE */
     .read_power = read_power,
     .power_off = power_off,
     .safe_key = safe_key,
