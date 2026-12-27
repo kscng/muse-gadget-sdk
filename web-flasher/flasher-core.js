@@ -17,7 +17,7 @@
 // console, comparing it with the manifest's, what to say when an install
 // stops, and the session log with every secret masked the way
 // esp32/tools/redact.py masks it. What it says to the user is an i18n.js
-// message (English and Japanese), drawn in the page's language.
+// message (English, Japanese and Brazilian Portuguese), drawn in the page's language.
 
 import { message } from "./i18n.js";
 

@@ -29,15 +29,19 @@ const scripts = Object.fromEntries(
   ),
 );
 
-// Runs fn in Japanese, then goes back to English.
-const ja = (fn) => () => {
-  setLanguage("ja");
+// Runs fn in the language, then goes back to English.
+const inLanguage = (lang) => (fn) => () => {
+  setLanguage(lang);
   try {
     return fn();
   } finally {
     setLanguage("en");
   }
 };
+
+const ja = inLanguage("ja");
+const ptBR = inLanguage("pt-BR");
+const TRANSLATIONS = LANGUAGES.filter((lang) => lang !== "en");
 
 const placeholders = (text) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
 const codeSpans = (text) => [...text.matchAll(/`[^`]+`/g)].map((m) => m[0]);
@@ -48,32 +52,34 @@ const KEEP = [
   "SDK", "https", "Seeed", "Watcher", "Dual_Serial", "PORT", "MB", "dBm", "VM", "IP",
 ];
 // The contributor's own Japanese says "serial chat" here.
-const REWORDED = { "status.chat": ["USB"] };
+const REWORDED = { ja: { "status.chat": ["USB"] } };
 const decode = (text) =>
   text.replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 const squash = (text) => text.replace(/\s+/g, " ");
 
-test("every key is in both languages, and nothing else is", () => {
-  assert.deepEqual(Object.keys(STRINGS.ja), Object.keys(STRINGS.en));
+test("every key is in every language, and nothing else is", () => {
   for (const lang of LANGUAGES) {
+    assert.deepEqual(Object.keys(STRINGS[lang]), Object.keys(STRINGS.en), lang);
     for (const [key, value] of Object.entries(STRINGS[lang])) assert.equal(typeof value, "string", `${lang} ${key}`);
   }
 });
 
-test("placeholders, code, bold and untranslatable words match in Japanese", () => {
-  for (const [key, en] of Object.entries(STRINGS.en)) {
-    const jaText = STRINGS.ja[key];
-    assert.deepEqual(placeholders(jaText), placeholders(en), key);
-    assert.deepEqual(codeSpans(jaText), codeSpans(en), key);
-    assert.equal(jaText.split("**").length, en.split("**").length, key);
-    for (const word of KEEP) {
-      if (en.includes(word) && !REWORDED[key]?.includes(word)) assert.ok(jaText.includes(word), `${key}: ${word}`);
+test("placeholders, code, bold and untranslatable words match in every translation", () => {
+  for (const lang of TRANSLATIONS) {
+    for (const [key, en] of Object.entries(STRINGS.en)) {
+      const text = STRINGS[lang][key];
+      assert.deepEqual(placeholders(text), placeholders(en), `${lang} ${key}`);
+      assert.deepEqual(codeSpans(text), codeSpans(en), `${lang} ${key}`);
+      assert.equal(text.split("**").length, en.split("**").length, `${lang} ${key}`);
+      for (const word of KEEP) {
+        if (en.includes(word) && !REWORDED[lang]?.[key]?.includes(word)) assert.ok(text.includes(word), `${lang} ${key}: ${word}`);
+      }
     }
   }
 });
 
 test("every Japanese string is translated", () => {
-  // install.dialogLanguage is Japanese only (the installer is English); the
+  // install.dialogLanguage is empty in English (the installer is English); the
   // footer's closing "." has no Japanese counterpart.
   const emptyEn = ["install.dialogLanguage"];
   const emptyJa = ["footer.built.after"];
@@ -86,6 +92,39 @@ test("every Japanese string is translated", () => {
     if (emptyEn.includes(key)) assert.equal(en, "", key);
     else assert.ok(en.trim(), key);
   }
+});
+
+test("every Brazilian Portuguese string is translated", () => {
+  // Names and punctuation that read the same in both.
+  const same = [
+    "settings.device", "settings.saveFailed", "status.device.fw", "status.device.wifi.state", "status.device.link.state",
+    "footer.built.after",
+  ];
+  for (const [key, en] of Object.entries(STRINGS.en)) {
+    const text = STRINGS["pt-BR"][key];
+    assert.ok(text.trim(), key);
+    if (same.includes(key)) assert.equal(text, en, key);
+    else assert.notEqual(text, en, key);
+    // Kept around the link and the button the page puts between the parts.
+    assert.equal(/^\s/.test(text), /^\s/.test(en), key);
+    assert.equal(/\s$/.test(text), /\s$/.test(en), key);
+  }
+});
+
+test("Brazilian Portuguese names buttons and sections as the page shows them", () => {
+  const pt = STRINGS["pt-BR"];
+  for (const [key, text] of Object.entries(pt)) {
+    for (const [, name] of text.matchAll(/“([^”]+)”/g)) assert.ok(pt["already.summary"].startsWith(name), `${key}: ${name}`);
+  }
+  for (const [key, label] of [
+    ["token.rememberNote", "token.forgetSaved"], ["install.noVersion", "already.checkVersion"],
+    ["install.noVersionBecause", "already.checkVersion"], ["install.portNotClosed", "already.checkVersion"],
+    ["install.portNotClosed", "already.send"], ["token.noAnswerTryOther", "already.send"],
+    ["install.holdsPort", "settings.summary"], ["already.holds", "settings.summary"],
+  ]) assert.ok(pt[key].includes(pt[label]), `${key}: ${label}`);
+  // What "until this says Done" waits for.
+  assert.ok(pt["transfer.noTouch"].endsWith("Concluído."));
+  for (const key of ["install.done", "token.sent"]) assert.ok(pt[key].startsWith("Concluído."), key);
 });
 
 test("every key the page and scripts use exists", () => {
@@ -120,10 +159,10 @@ test("the page's English is the table's, and no visible text bypasses it", () =>
     .replace(leaf, "")
     .replace(/<[^>]+>/g, " ");
   const words = squash(decode(rest)).trim().split(" ").filter(Boolean);
-  assert.deepEqual(words.sort(), ["1", "2", "BOOT", "EN", "gadgets.muse.ai", "main", "日本語"].sort());
+  assert.deepEqual(words.sort(), ["1", "2", "BOOT", "EN", "gadgets.muse.ai", "main", "PT", "日本語"].sort());
 });
 
-test("the no-JavaScript message is the table's, in both languages", () => {
+test("the no-JavaScript message is the table's, in every language", () => {
   const noscript = html.match(/<noscript>([\s\S]*?)<\/noscript>/)[1];
   for (const lang of LANGUAGES) {
     const text = noscript.match(new RegExp(`<p class="warning" lang="${lang}">([^<]*)</p>`))?.[1];
@@ -210,7 +249,7 @@ const pageDocument = () => {
 test("switching language redraws every marked element, the title and <html lang>", () => {
   const doc = pageDocument();
   assert.ok(doc.elements.length > 40);
-  for (const lang of ["ja", "en", "ja"]) {
+  for (const lang of ["ja", "en", "pt-BR", "ja"]) {
     setLanguage(lang);
     translatePage(doc);
     assert.equal(doc.documentElement.lang, lang);
@@ -229,12 +268,18 @@ test("the choice persists; the browser's language counts only until one is made"
   const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
   assert.equal(initLanguage({ storage, languages: ["en-US", "ja"] }), "en");
   assert.equal(initLanguage({ storage, languages: ["ja-JP", "en"] }), "ja");
+  assert.equal(initLanguage({ storage, languages: ["pt-BR", "en"] }), "pt-BR");
+  assert.equal(initLanguage({ storage, languages: ["pt-PT"] }), "pt-BR");
+  assert.equal(initLanguage({ storage, languages: ["en-US", "pt-BR"] }), "en");
   assert.equal(store.size, 0);   // detecting stores nothing
   setLanguage("en", { storage });
   assert.equal(store.get(STORAGE_KEY), "en");
   assert.equal(initLanguage({ storage, languages: ["ja-JP"] }), "en");
   setLanguage("ja", { storage });
   assert.equal(initLanguage({ storage, languages: ["en-US"] }), "ja");
+  setLanguage("pt-BR", { storage });
+  assert.equal(initLanguage({ storage, languages: ["en-US"] }), "pt-BR");
+  setLanguage("ja", { storage });
   // Unknown languages are refused and stored junk is ignored.
   assert.equal(setLanguage("fr", { storage }), "ja");
   assert.equal(store.get(STORAGE_KEY), "ja");
@@ -257,6 +302,11 @@ test("messages and errors follow the language after they're made", () => {
     assert.equal(e.message, "実機にトークンを保存できませんでした（error nvs）。");
     assert.equal(new DeviceSettingsError("OPEN", { error: "Busy" }).message, "ポートを開けませんでした（Busy）。他のシリアルモニターを閉じてやり直してください。");
     assert.equal(t("flash.tooSmall", { needed: 16, size: 8 }).includes("16 MB"), true);
+  })();
+  ptBR(() => {
+    assert.equal(render(status), "Brilho: O gadget não respondeu. Recarregue para ver as configurações dele.");
+    assert.equal(e.message, "O gadget não conseguiu salvar o token (error nvs).");
+    assert.equal(render([message("settings.saved"), message("settings.disconnected")]), "Salvo. O gadget confirmou todas as alterações. Desconectado.");
   })();
   // Text from elsewhere (the device, the browser) is shown as it is.
   assert.equal(render("connected"), "connected");

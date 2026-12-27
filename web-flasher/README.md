@@ -134,7 +134,7 @@ is uploaded.
 The pure logic (version compare, masking, stop messages, the log) is in
 `flasher-core.js`, which `esp32/tests/test_web_flasher.py` runs in Node,
 against `tools/redact.py` for the masking. What these steps say is in
-`i18n.js` in English and Japanese like the rest of the page (`install.*`,
+`i18n.js` in every language, like the rest of the page (`install.*`,
 `stop.*`, `transfer.*`, `version.*`, `log.*`); the lines the page adds to the
 installer's dialog follow the page's language, while the dialog's own text
 stays English. The session log's own lines are English; status lines go in
@@ -220,23 +220,28 @@ go one at a time, and a failed one shows what the gadget has instead.
 
 ## Languages
 
-The page is in English, with a Japanese switch in the header. The visitor's
-choice is kept in this browser (`localStorage`); until they choose, a browser
-whose first language is Japanese gets Japanese. Every piece of text is in
-`i18n.js`, by key, in both languages: index.html marks elements with
+The page is in English, with a switch for Japanese and Brazilian Portuguese in
+the header. The visitor's choice is kept in this browser (`localStorage`);
+until they choose, a browser whose first language is Japanese gets Japanese,
+and one whose first language is Portuguese, of any country, gets Brazilian
+Portuguese. Every piece of text is in `i18n.js`, by key, in every language:
+index.html marks elements with
 `data-i18n="key"` (or `data-i18n-label` for an `aria-label`), and the scripts
 call `t(key, params)`. Switching redraws all of it, status lines included.
 Text is only ever set as text, never as HTML.
 
-- Add new text to both tables. `tests/i18n.test.mjs` fails on a key missing
-  from either, on placeholders (`{name}`) or code that differ, and on visible
+- Add new text to every table. `tests/i18n.test.mjs` fails on a key missing
+  from any, on placeholders (`{name}`) or code that differ, and on visible
   text in index.html that isn't in the table.
 - Keep names, domains, URLs, console commands and token formats as they are.
 - ESP Web Tools' install dialog has no language setting (10.4.0), so it stays
-  in English; the page says so in Japanese.
+  in English; the page says so in the other languages.
 - The Japanese was machine-translated and reviewed, reusing the contributor's
   own Japanese for the Device settings terms. Corrections from native
   speakers are welcome.
+- The Brazilian Portuguese was machine-translated and reviewed by a native
+  speaker, reusing the terms of the firmware's own
+  (`esp32/components/muse/muse_lang.c`).
 
 ## Adding a board
 

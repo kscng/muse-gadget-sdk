@@ -61,7 +61,7 @@ class Element {
 const elements = new Map();
 for (const [, tag, attrs] of html.matchAll(/<([a-z][\w-]*)\b([^>]*)>/g)) {
   const attributes = Object.fromEntries([...attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)].map(([, n, v]) => [n, v ?? ""]));
-  // The language buttons have no id: they go in as lang-en and lang-ja.
+  // The language buttons have no id: they go in as lang-en, lang-ja and so on.
   const id = attributes.id ?? (attributes["data-lang"] && `lang-${attributes["data-lang"]}`);
   if (id) elements.set(id, new Element(tag, attributes));
 }
