@@ -1,6 +1,6 @@
 # Skill Catalog
 
-67 active skills: 65 device/family skills, one shared Google Cast skill, and one Linux wake-word setup skill.
+68 active skills: 66 device/family skills, one shared Google Cast skill, and one Linux wake-word setup skill.
 Use the matching device skill for model compatibility, setup, safety and supported operations.
 
 ## Gadget setup
@@ -96,3 +96,7 @@ Use the matching device skill for model compatibility, setup, safety and support
 - [Tesla](gadget-tesla/SKILL.md) — self-hosted status, drive/charge history and efficiency analytics via Fleet API, TeslaMate and Fleet Telemetry; read-only by default.
 - [Google Nest Thermostats](gadget-google-nest-thermostats/SKILL.md) — temperature and setpoints via a Smart Device Management bridge.
 - [VeSync humidifier](gadget-vesync-humidifier/SKILL.md) — cloud only; needs internet and a VeSync account: Levoit humidifier state and control.
+
+## Health and wearables
+
+- [Garmin Connect Personal API](gadget-garmin-personal-api/SKILL.md) — cloud only; needs internet and a Garmin Personal API key: read-only activities, sleep, HRV, Body Battery, stress, steps and other health metrics.
