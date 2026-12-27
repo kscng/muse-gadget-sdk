@@ -1990,7 +1990,7 @@ static bool record_note(void)
     }
     mark(M_RELEASE);
     double secs = (double)s_turn.pcm_bytes / (MIC_RATE * 2);
-    if (secs < 0.3) {
+    if (secs < MUSE_CHAT_NOTE_MIN_MS / 1000.0) {
         turn_fail("DIDN'T CATCH THAT");   /* resets the half-sent request */
         return true;
     }

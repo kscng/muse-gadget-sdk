@@ -80,6 +80,9 @@ void muse_chat_set_resting(bool resting);
 
 /* ---- Push-to-talk turns (voice task only) ---- */
 
+/* The shortest voice note Muse is sent, in ms: a shorter one fails its turn every time. */
+#define MUSE_CHAT_NOTE_MIN_MS 300
+
 /* Token set and Wi-Fi up: a press can start a turn. */
 bool muse_chat_ready(void);
 

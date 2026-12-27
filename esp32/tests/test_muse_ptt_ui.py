@@ -716,6 +716,12 @@ int main(void)
             with self.subTest(board=board, realtime=realtime):
                 self.run_case('voice', 196, board=board, realtime=realtime)
 
+    def test_a_note_too_short_to_send_is_dropped_not_saved(self):
+        # Saved, it would fail every try and hold up the notes behind it.
+        for board, realtime in ((1, 1), (1, 0), (3, 0), (4, 0)):
+            with self.subTest(board=board, realtime=realtime):
+                self.run_case('voice', 380, board=board, realtime=realtime)
+
     def test_turning_listening_off_sends_nothing_more(self):
         # Off after admission: no turn opens. Off while recording: the note
         # is dropped, even with listening already back on. Off while a note
