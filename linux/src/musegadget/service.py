@@ -358,7 +358,9 @@ class Service:
             try:
                 cleaner = self._cleaner
                 if cleaner is not None and cleaner.is_alive():   # a removal still pending is written first
-                    self._cleanups.put(None)
+                    # One deadline for both: the worker starts no try past it, and this waits at least until it, so
+                    # nothing of this service tries a removal once run() has returned.
+                    self._cleanups.put(time.monotonic() + REMOVAL_WAIT_S)
                     await asyncio.to_thread(cleaner.join, REMOVAL_WAIT_S)
                 elif self._unqueued is not None:   # no worker: here, without waiting on the owner lock
                     await self._remove_before_stopping(*self._unqueued)
@@ -597,10 +599,11 @@ class Service:
         while True:
             removal = self._cleanups.get()
             try:
-                if removal is None:
-                    deadline = time.monotonic() + REMOVAL_WAIT_S
-                    while pending is not None and self._remove(*pending) is None and time.monotonic() < deadline:
-                        time.sleep(0.1)
+                if isinstance(removal, float):   # the stop, with run()'s deadline: no try starts past it
+                    while pending is not None and time.monotonic() < removal:
+                        if self._remove(*pending) is not None:
+                            break
+                        time.sleep(max(0.0, min(0.1, removal - time.monotonic())))
                     return
                 pending = removal if self._remove(*removal) is None else None
             finally:
