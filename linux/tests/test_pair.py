@@ -79,7 +79,11 @@ def test_a_paired_device_is_left_alone_unless_forced(state, monkeypatch, capsys)
 
     assert cli.main(["pair", "--timeout", "60"]) == 1
     assert capsys.readouterr().err == "Already paired. Run `musegadget unpair` first, or pass --force.\n"
+    token = "mgst_" + "A" * 43
+    monkeypatch.setenv(config.SDK_TOKEN_ENV, token)
     assert cli.main(["pair", "--force", "--timeout", "60"]) == 0
+    warning = capsys.readouterr().err
+    assert "Security warning" in warning and token not in warning
 
 
 def test_an_invalid_sdk_token_stops_pairing_before_setup_opens(state, monkeypatch, capsys):
@@ -99,7 +103,10 @@ def test_completed_setup_reports_paired(state, monkeypatch, capsys):
     output = capsys.readouterr()
     assert output.out == ("Setup open for 2 minutes. In the Muse app, add a device\n"
                           "and choose MuseGadgetABCDEF.\nPaired.\n")
-    assert output.err == ("No SDK token yet. Get one at gadgets.muse.ai and run "
+    token_note, _, warning = output.err.partition("Security warning")
+    assert "configured Linux account" in warning and "run commands" in warning
+    assert "read, write or delete files" in warning and "without asking each time" in warning
+    assert token_note == ("No SDK token yet. Get one at gadgets.muse.ai and run "
                           "`bash install.sh --sdk-token mgst_…`; gadgets without one will stop pairing.\n")
 
 

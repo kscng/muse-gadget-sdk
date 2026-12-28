@@ -30,7 +30,7 @@ from musegadget.service import Service
 from musegadget.terminal_chat import LiveReplies, LiveUsers, run_chat
 from test_link_client import registered_session
 from test_muse_turn import REPLY_TEXT_VECTORS, event
-from test_service import run_with_socket
+from test_service import ask, run_with_socket
 
 
 def test_live_replies_include_phone_activity_and_final_corrections():
@@ -673,6 +673,59 @@ def _scripted_chat(monkeypatch, path, send):
     monkeypatch.setenv(config.SOCKET_ENV, str(path))
     monkeypatch.setattr(terminal_chat, "_send", send)
     return Session(), events, ready
+
+
+def test_first_terminal_chat_shows_access_reminder_once(monkeypatch):
+    async def check(service, path):
+        service._chat_reminder_pending = True
+        service._current, _, _ = _scripted_chat(monkeypatch, path, None)
+        # An older client cannot display the reminder.
+        assert await ask(path, b'{"op":"subscribe_chat"}\n') == {"type": "ready"}
+        for first in (True, False):
+            service._current, _, _ = _scripted_chat(monkeypatch, path, None)
+            stdin = asyncio.StreamReader()
+            stdin.feed_eof()
+            output = io.StringIO()
+            await run_chat(input_reader=stdin, output=output)
+            text = output.getvalue()
+            assert text.count("Security reminder") == int(first)
+            if first:
+                assert text.index("run commands and read, write or delete files") < text.index("Chatting with")
+                assert "without asking each time" in text
+
+    run_with_socket(check)
+
+
+@pytest.mark.parametrize("new_pairing", [False, True])
+def test_failed_reminder_retries_only_for_the_same_pairing(monkeypatch, new_pairing):
+    from unittest.mock import Mock
+
+    async def check(service, path):
+        monkeypatch.setattr(service, "_owner_unchanged", lambda: True)
+        service._owner = service._warned_owner = "first"
+        service._chat_reminder_pending = True
+        service._current, _, _ = _scripted_chat(monkeypatch, path, None)
+        request = b'{"op":"subscribe_chat","access_reminder":true}\n'
+
+        async def reconnect_then_fail():
+            writer.drain.side_effect = BrokenPipeError
+            service._current, _, _ = _scripted_chat(monkeypatch, path, None)
+            if new_pairing:
+                # The replacement pairing already delivered its own reminder.
+                service._owner = service._warned_owner = "second"
+            raise BrokenPipeError()
+
+        writer = Mock(spec=asyncio.StreamWriter)
+        writer.drain.side_effect = reconnect_then_fail
+        await service._local_subscribe(json.loads(request), asyncio.StreamReader(), writer)
+        assert json.loads(writer.write.call_args_list[0].args[0])["access_reminder"]
+        expected = {"type": "ready"}
+        if not new_pairing:
+            expected["access_reminder"] = True
+        assert await ask(path, request) == expected
+        assert await ask(path, request) == {"type": "ready"}
+
+    run_with_socket(check)
 
 
 def test_plain_output_strips_status_controls_and_relabels_interrupted_replies(monkeypatch):

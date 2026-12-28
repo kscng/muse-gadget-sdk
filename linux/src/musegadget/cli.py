@@ -37,6 +37,11 @@ def _setup_open(window: SetupWindow) -> None:
         print("No SDK token yet. Get one at gadgets.muse.ai and run "
               "`bash install.sh --sdk-token mgst_…`; gadgets without one will stop pairing.",
               file=sys.stderr)
+    print("Security warning\n"
+          "Pairing gives Muse the permissions of the configured Linux account.\n"
+          "By default, Muse can run commands and read, write or delete files on\n"
+          "this computer without asking each time. This can expose private data\n"
+          "or cause data loss. Only pair with a Muse you trust.", file=sys.stderr, flush=True)
     print(f"Setup open for {window.timeout_s // 60} minutes. In the Muse app, add a device")
     print(f"and choose {window.ble_name}.")
 

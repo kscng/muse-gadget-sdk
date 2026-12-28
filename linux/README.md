@@ -25,7 +25,8 @@ command.
 
 > **Note:** Built by hackers, for hackers, just for fun. Proceed at your own
 > risk! Muse gets the same access to the machine as the account you install it
-> for.
+> for. By default, it can run commands and read, write or delete files
+> without asking you each time.
 
 ## What you need
 

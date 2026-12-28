@@ -736,6 +736,30 @@ PROXY=http://proxy.example:3128 as_root env | grep -c -E '^(TMPDIR|TMP|TEMP)=' |
     assert result.stdout.split()[:2] == ["0", "0"]
 
 
+@pytest.mark.parametrize("admin", [False, True])
+def test_admin_warning_precedes_account_confirmation(admin):
+    sudo_check = "echo '(ALL) NOPASSWD: ALL'" if admin else "return 1"
+    script = f"""
+source "{INSTALL_SH}"
+RUN_AS=nobody ELEVATE=sudo
+as_root() {{ {sudo_check}; }}
+ask() {{ echo CONFIRM; return 1; }}
+choose_account
+"""
+    result = subprocess.run(["bash"], input=script, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, timeout=60)
+    assert result.returncode != 0
+    before, prompt, after = result.stdout.partition("CONFIRM")
+    assert prompt and "cancelled" in after
+    notice = " ".join(before.split())
+    assert "run commands and read, write or delete files as 'nobody'" in notice
+    assert "without asking each time" in notice
+    assert ("administrator privileges" in notice) == admin
+    assert ("Muse could take full control of this computer, with potentially irreversible consequences." in notice) == admin
+    assert before.count("warning:") == int(admin)
+    assert "warning:" not in after
+
+
 def test_a_prompt_without_a_terminal_asks_for_yes(tmp_path):
     # /dev/tty exists but can't be opened without a controlling terminal.
     script = f'source "{INSTALL_SH}"; ASSUME_YES=0; if ask "Continue?"; then echo YES; else echo NO; fi'
@@ -2517,7 +2541,9 @@ choose_account
 """
     result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    assert ("administrator (doas) rights" in result.stdout) == admin
+    assert "without asking each time" in result.stdout
+    assert ("administrator privileges" in result.stderr) == admin
+    assert result.stderr.count("warning:") == int(admin)
 
 
 def test_every_init_starts_musegadget_after_bluez():

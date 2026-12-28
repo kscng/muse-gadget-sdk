@@ -97,7 +97,7 @@ class PlainDisplay:
         self.at_start = True
         self.interrupted = False
 
-    def write(self, text):
+    def write(self, text, *, persist=True):
         self._write(text)
         # A later reply chunk must not continue unlabeled after this line.
         self.interrupted = True
@@ -176,13 +176,14 @@ class TerminalDisplay:
             self.close()
             raise
 
-    def write(self, text):
+    def write(self, text, *, persist=True):
         text = text.strip()
         if text:
             self.entries.append((None, text))
-            # Preserve exceptional exit notices after the full-screen view closes.
-            self.notice.append(text)
-            self.notice = self.notice[-8:]
+            if persist:
+                # Preserve exceptional exit notices when the terminal closes.
+                self.notice.append(text)
+                self.notice = self.notice[-8:]
         self.dirty = True
         self.draw()
 

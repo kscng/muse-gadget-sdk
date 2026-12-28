@@ -193,7 +193,7 @@ def paired_device(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [None, "connection", "hook"])
-def test_a_subclass_runs_its_own_device_and_work_on_the_service_session(paired_device, monkeypatch, failure):
+def test_a_subclass_runs_its_own_device_and_work_on_the_service_session(paired_device, monkeypatch, caplog, failure):
     monkeypatch.setattr("musegadget.service.BACKOFF_BASE_S", 0)
     served = []
     commands = {"lamp.on": {"description": "Turn on the lamp", "required": {}, "optional": {}}}
@@ -280,6 +280,7 @@ def test_a_subclass_runs_its_own_device_and_work_on_the_service_session(paired_d
 
     asyncio.run(bounded_scenario(scenario()))
     assert served == (["vm-1", "vm-1"] if failure else ["vm-1"])
+    assert "without asking each time" not in caplog.text
 
 
 
@@ -576,6 +577,37 @@ def test_output_shows_no_sdk_token_characters(tmp_path, monkeypatch, capsys):
     assert f"SDK token: {len(token)} chars, sha256 {digest}\n" in shown
     assert not [secret[i:i + 8] for i in range(len(secret) - 7) if secret[i:i + 8] in shown]
     assert config.sdk_token_fingerprint(None) == "none"
+
+
+def test_computer_access_warning_on_first_successful_registration_per_pairing(paired_device, caplog):
+    class LocalService(Service):
+        async def serve(self, session, vm, stop):
+            return session._handle({"id": session._register_id, "ok": vm["accepted"]}) or Outcome.CLOSED
+
+    async def scenario():
+        service = LocalService(identity=Identity("02:00:00:00:00:01"), executor=Executor(Account.current()))
+        vm = {"vm_id": "test", "vm_name": "test", "vm_auth_token": "unused"}
+        first = fresh_pairing()
+        rotated = {**first, "pairing_id": config.pairing_owner(first), "refresh_token": "rotated"}
+        outcome, _ = await service._session(dict(vm, accepted=False), first)
+        assert outcome is Outcome.FORBIDDEN and not service._chat_reminder_pending
+        assert "without asking each time" not in caplog.text
+        vm["accepted"] = True
+        await service._session(vm, first)
+        assert service._chat_reminder_pending
+        service._chat_reminder_pending = False   # the first chat received it
+        for record in (first, rotated):
+            await service._session(vm, record)
+            assert not service._chat_reminder_pending
+            assert caplog.text.count("without asking each time") == 1
+        await service._session(vm, {**rotated, "pairing_id": "replacement"})
+        assert service._chat_reminder_pending
+        assert caplog.text.count("without asking each time") == 2
+
+    asyncio.run(scenario())
+    assert Account.current().name in caplog.text and "run commands" in caplog.text
+    assert "read, write or delete files" in caplog.text
+    assert "rotated" not in caplog.text and "replacement" not in caplog.text
 
 
 def test_reconnected_sessions_share_command_slots(monkeypatch):
