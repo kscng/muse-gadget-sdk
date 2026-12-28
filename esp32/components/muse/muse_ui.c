@@ -4785,7 +4785,11 @@ static void update_status(muse_mode_t mode, float now)
             const lv_font_t *font = lv_obj_get_style_text_font(lbl, 0);
             lv_text_get_size(&size, shown, font, 0, CAPTION_LINE_SPACE,
                              l->w / l->scale, LV_TEXT_FLAG_NONE);
-            int height = size.y < l->h / l->scale ? size.y : l->h / l->scale;
+            /* +2: the CJK fallback's glyphs (Noto, line_height 31) hang
+             * below the primary font's 16 px line box, so a label exactly
+             * size.y tall clips the last line's bottom row. The pad is
+             * unscaled (4 px on screen at scale 2) and costs no line. */
+            int height = size.y + 2 < l->h / l->scale + 2 ? size.y + 2 : l->h / l->scale + 2;
             if (height < 1) height = 1;
             lv_obj_set_height(lbl, height);
             lv_obj_set_style_transform_pivot_y(lbl, height / 2, 0);
