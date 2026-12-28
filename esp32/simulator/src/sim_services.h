@@ -17,6 +17,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "muse_ble.h"
@@ -63,3 +64,5 @@ void sim_haptics_poll(void);
 extern unsigned sim_stubs_settings_writes;
 
 void sim_services_set_call(bool on);
+/* The call caption page the UI asked for (muse_voice_call_set_page), 0 if it hasn't. */
+size_t sim_services_call_page(void);

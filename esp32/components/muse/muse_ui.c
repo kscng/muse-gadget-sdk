@@ -114,7 +114,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include "muse_wifi_portal.h"   /* setup from a phone holds the turn (orient_held) */
 #endif
 #endif
-#if CONFIG_MUSE_TAP_TO_INTERRUPT
+#if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call.h"
 #endif
 #include "muse_volume_swipe.h"
@@ -1815,15 +1815,14 @@ static int reply_glyph_px(uint32_t letter, uint32_t next)
     return lv_font_get_glyph_width(s_answers[layout].font, letter, next) * s_answers[layout].scale;
 }
 
-/* Live captions are a rolling tail, not paged voice-note replies. Keep the
- * latest whole words visible when the larger reading font fills its box. */
-static const char *live_caption_tail(const char *text, const answer_layout_t *layout, const lv_font_t *font)
+/* Live captions are a rolling tail, not paged voice-note replies: the latest
+ * whole words of `text` that fit w x h px of `font`. */
+static const char *caption_tail(const char *text, const lv_font_t *font, int32_t line_space, int32_t w, int32_t h)
 {
     lv_point_t size;
     for (;;) {
-        lv_text_get_size(&size, text, font, 0, CAPTION_LINE_SPACE,
-                         layout->w / layout->scale, LV_TEXT_FLAG_NONE);
-        if (size.y * layout->scale <= layout->h || !*text) return text;
+        lv_text_get_size(&size, text, font, 0, line_space, w, LV_TEXT_FLAG_NONE);
+        if (size.y <= h || !*text) return text;
         const char *next = text;
         while (*next && *next != ' ' && *next != '\n') next++;
         if (!*next) {   /* a long word: discard one complete UTF-8 character */
@@ -1833,6 +1832,21 @@ static const char *live_caption_tail(const char *text, const answer_layout_t *la
         while (*next == ' ' || *next == '\n') next++;
         text = next;
     }
+}
+
+/* Keep the latest whole words visible when the larger reading font fills its box. */
+static const char *live_caption_tail(const char *text, const answer_layout_t *layout, const lv_font_t *font)
+{
+    return caption_tail(text, font, CAPTION_LINE_SPACE, layout->w / layout->scale, layout->h / layout->scale);
+}
+
+/* As much of a call's caption as the caption label under Muse shows, from its end. */
+static const char *caption_label_tail(const char *text)
+{
+    lv_obj_update_layout(s_caption_lbl);   /* its font and size for this caption */
+    return caption_tail(text, lv_obj_get_style_text_font(s_caption_lbl, 0),
+                        lv_obj_get_style_text_line_space(s_caption_lbl, 0), lv_obj_get_content_width(s_caption_lbl),
+                        lv_obj_get_content_height(s_caption_lbl));
 }
 
 static void update_control_hints(muse_mode_t mode);
@@ -4777,6 +4791,9 @@ static void update_status(muse_mode_t mode, float now)
         }
         if (answer >= 0 && muse_voice_in_call()) {
             shown = live_caption_tail(shown, &s_answers[answer], lv_obj_get_style_text_font(lbl, 0));
+        } else if (s_reply_lbl && shown == caption && muse_voice_in_call()) {
+            /* The reply's page under Muse once it stops speaking: its last words, not its first. */
+            shown = caption_label_tail(shown);
         }
         lv_label_set_text(lbl, shown);
         if (answer == ANSWER_READ) {
@@ -5617,6 +5634,12 @@ esp_err_t muse_ui_start(void)
     muse_theme_lvgl_init();
     muse_pixel_set_background(muse_theme_background());
     build_screen();
+#if CONFIG_MUSE_REALTIME_VOICE
+    /* A call's reply comes in pages. With a reply box (full-size screens) each label a call's caption shows on
+     * keeps its latest words (live_caption_tail, caption_label_tail), so a page can fill the box; the small
+     * screens' band and the home's state line show a caption whole, so their pages fit them. */
+    muse_voice_call_set_page(s_reply_lbl && !s_home ? MUSE_VOICE_CALL_PAGE_MAX : MUSE_VOICE_CALL_PAGE);
+#endif
     if (s_home && s_status) {   /* the Status page is the home's */
         muse_status_build(s_status);
     }

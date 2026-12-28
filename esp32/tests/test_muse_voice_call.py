@@ -447,7 +447,8 @@ class VoiceCallSession(unittest.TestCase):
              'quit_mid_append', 'device_barge_in_hold_then_stop', 'device_barge_in_hold_stale_stop',
              'device_barge_in_hold_unnamed', 'ptt_input_suppressed', 'ptt_input_suppressed_other',
              'hands_free_input_suppressed', 'ptt_gate_dropped', 'suppressed_turns',
-             'suppressed_before_turn', 'ptt_stale_say_again', 'suppressed_flood_keeps_alias', 'thread_identity']
+             'suppressed_before_turn', 'ptt_stale_say_again', 'suppressed_flood_keeps_alias',
+             'cjk_call_captions', 'thread_identity']
 
     INC = ['-I', str(FAKES), '-I', str(TESTS), '-I', str(MUSE)]
 
@@ -583,6 +584,9 @@ class VoiceCallSession(unittest.TestCase):
 
     def test_captions_that_arent_utf8_stay_within_a_page(self):
         self.run_case('caption_not_utf8')
+
+    def test_cjk_captions_page_between_characters_and_fill_a_longer_page(self):
+        self.run_case('cjk_call_captions')
 
     def test_early_media_answers_its_turn_and_a_lost_reply_keeps_it_once(self):
         self.run_case('hands_free_early_media_and_keep_cap')

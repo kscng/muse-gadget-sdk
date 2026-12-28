@@ -2458,7 +2458,7 @@ static void run_call(bool ptt, size_t waking_chunks)
     s_call_kept = false;   /* any call answers one asked for */
     static int16_t out[MUSE_AUDIO_CHUNK];
     static const int16_t silence[MUSE_AUDIO_CHUNK];
-    char text[96] = "";
+    char text[MUSE_VOICE_CALL_PAGE_MAX + 1] = "";   /* a reply's page (muse_voice_call_set_page) */
     call_ui_t c = { .ptt = ptt, .held = ptt, .input_epoch = s_press_input_epoch, .asked = s_call_asked };
     s_call_asked = (muse_input_event_t){ .type = MUSE_PTT_DOWN };   /* the next call is a press's unless it's asked */
     /* Hands-free on an echo-cancelled board: full duplex (the caller can barge in on a reply). The canceller's first

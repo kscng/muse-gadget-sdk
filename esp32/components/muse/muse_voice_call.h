@@ -54,7 +54,7 @@ typedef enum {
     MUSE_VOICE_CALL_EV_NONE,
     MUSE_VOICE_CALL_EV_READY,     /* live: the mic goes to Muse */
     MUSE_VOICE_CALL_EV_HEARD,     /* text: what Muse heard */
-    MUSE_VOICE_CALL_EV_REPLY,     /* text: the last words of Muse's reply */
+    MUSE_VOICE_CALL_EV_REPLY,     /* text: Muse's reply, the page it's on so far (muse_voice_call_set_page) */
     MUSE_VOICE_CALL_EV_HOLD,      /* Muse holds the input (switching it): the mic is ignored */
     MUSE_VOICE_CALL_EV_RESUME,
     MUSE_VOICE_CALL_EV_ENDED,     /* text: why. Nothing more comes for this call */
@@ -107,6 +107,21 @@ muse_voice_call_ev_t muse_voice_call_event(char *text, size_t cap);
 /* As above, with an optional flag indicating that this event ends a call
  * at the gadget's request. Other end reasons keep their diagnostic text. */
 muse_voice_call_ev_t muse_voice_call_event_detail(char *text, size_t cap, bool *local_hangup);
+
+/*
+ * A hands-free reply's words come in pages: each MUSE_VOICE_CALL_EV_REPLY
+ * carries the page so far, cut at a word (in a run without spaces, at a
+ * character), and once it holds this many bytes the next page starts.
+ * MUSE_VOICE_CALL_PAGE suits a caption that shows a page whole (two lines of
+ * 16 columns, a small screen's band). A UI whose caption labels show the
+ * latest words of a longer page, as muse_ui.c's do on full-size screens,
+ * raises it, up to MUSE_VOICE_CALL_PAGE_MAX: a page of CJK then fills a big
+ * read box. Any task; a call takes it at its start. Read a REPLY into
+ * MUSE_VOICE_CALL_PAGE_MAX + 1 bytes.
+ */
+#define MUSE_VOICE_CALL_PAGE 32
+#define MUSE_VOICE_CALL_PAGE_MAX 240
+void muse_voice_call_set_page(size_t bytes);
 
 /*
  * A push-to-talk call's state for the screen, read without locking (each
