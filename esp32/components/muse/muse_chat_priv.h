@@ -118,10 +118,17 @@ static inline size_t muse_chat_node_field(char *out, size_t cap, const char *nod
 
 /* A voice note is a POST /chat/stream body: the head (muse_note_head:
  * {"node_id":..., then NOTE_FIELDS), a base64 WAV, NOTE_TAIL. */
+/* A StackChan's notes carry its name in the file name, so Muse can tell them from the phone app's. */
+#if CONFIG_MUSE_STACKCHAN_HEAD
+#define MUSE_HATCH_NOTE_NAME "stackchan_voice_note.wav"
+#else
+#define MUSE_HATCH_NOTE_NAME "voice_note.wav"
+#endif
+
 #define MUSE_NOTE_FIELDS \
     "\"message\":\"\",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
     "\"items\":[{\"type\":\"file\"," \
-    "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\""
+    "\"mime_type\":\"audio/wav\",\"filename\":\"" MUSE_HATCH_NOTE_NAME "\",\"data_base64\":\""
 #define MUSE_HATCH_NOTE_TAIL "\"}]}"
 #define MUSE_NOTE_HEAD_MAX (1 + 16 + MUSE_CHAT_NODE_MAX + sizeof(MUSE_NOTE_FIELDS))
 

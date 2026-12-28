@@ -71,10 +71,13 @@
 #include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
+#include "lwip/netdb.h"
 #include "lwip/sockets.h"
 
 extern "C" {
 #include "cJSON.h"
+#include "esp_crt_bundle.h"
+#include "esp_http_client.h"
 #include "minimp3.h"
 #include "muse_account_api.h"
 #include "muse_link.h"
@@ -82,7 +85,9 @@ extern "C" {
 #include "muse_state.h"
 #include "muse_wifi.h"
 }
+#include "mbedtls/base64.h"
 #include "muse_chat_priv.h"
+#include <math.h>
 #include "muse_options.h"
 #include "sdkconfig.h"
 #if CONFIG_MUSE_REALTIME_VOICE
@@ -99,6 +104,10 @@ extern "C" {
 #include "noise_device_key_auth.h"
 #include "noise_device_key_handshake.h"
 #include "noise_device_key_time.h"
+#if CONFIG_MUSE_STACKCHAN_HEAD
+#include "muse_head.h"
+#include "muse_head_tone.h"
+#endif
 
 #include <xplat/noise/core/ClientSession.h>
 #include <xplat/noise/core/InitiatorHandshake.h>
@@ -119,6 +128,7 @@ static const char *TAG = "muse_chat_session";
 #define SCRATCH (64 * 1024)                /* inbound frames reassemble up to this */
 #define NDJSON_LINE_MAX (16 * 1024)               /* one NDJSON line / the chat ack */
 #define SUB_LINE_MAX (256 * 1024)          /* an event line grows its buffer up to this */
+#define PHOTO_WAIT_US (45 * 1000000LL)      /* how long a turn waits for Muse to describe a photo it was sent */
 #define CHAT_PART (16 * 1024)              /* one body chunk of a long typed message */
 #if CONFIG_MUSE_HATCH_COMPACT_BUFFERS       /* 2 MB of PSRAM: see its Kconfig help */
 #define MP3_BUF (128 * 1024)
@@ -154,9 +164,9 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define AUTO_RETRY_MAX_US (120 * 1000000LL)
 #define FINAL_TIMEOUT_US (15 * 1000000LL)  /* release -> final transcript */
 #define REPLY_TIMEOUT_US (60 * 1000000LL)  /* chat posted -> first assistant message */
-#define TURN_CAP_US (180 * 1000000LL)
+#define TURN_CAP_US (15 * 60 * 1000000LL)  /* long jobs: Muse can work for minutes and the answer is still spoken */
 #define SETTLE_US (3 * 1000000LL)          /* quiet period that ends a turn */
-#define BUSY_HOLD_US (20 * 1000000LL)      /* how long a busy agent keeps it open */
+#define BUSY_HOLD_US (5 * 60 * 1000000LL)  /* how long a busy agent keeps it open */
 #define TEXT_REPLY_TIMEOUT_US (5 * 60 * 1000000LL)   /* typed turns: agents can work a while */
 #define TEXT_TURN_CAP_US (15 * 60 * 1000000LL)
 #define TEXT_BUSY_HOLD_US (5 * 60 * 1000000LL)
@@ -182,6 +192,7 @@ enum cmd_type_t : uint8_t {
     CMD_UI_TEXT,
 #endif
     CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION,
+    CMD_TRANSCRIPT, CMD_POST_PHOTO,   /* StackChan: a transcript to send, a photo to post */
 #if CONFIG_MUSE_PHOTO_NOTES
     CMD_PHOTO,
 #endif
@@ -251,7 +262,7 @@ static int64_t s_auto_backoff_us = AUTO_RETRY_MIN_US;
 
 /* ---- Streams on the connection ---- */
 
-enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE };
+enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE, K_PHOTO };
 
 struct stream_t {
     int64_t id;
@@ -285,6 +296,9 @@ struct msg_t {
     uint32_t pcm_start;      /* where its speech starts in the reply audio */
     uint32_t pcm_frames;     /* estimated duration, refined as MP3 completes */
     uint32_t pcm_end;        /* final queued cursor, including the caption hold */
+    uint8_t emotion;         /* Muse's leading [tag], as an index (muse_head_tone.h); 0 for none */
+    bool tag_done;           /* the start of the text has been checked for a tag */
+    bool tag_pending;        /* it starts like a tag but the "]" hasn't arrived: don't caption it yet */
 };
 
 struct resampler_t {
@@ -324,6 +338,10 @@ struct turn_t {
     char committed[512];     /* finals that arrived before the half-close */
     char partial[512];
     char user_ids[2][80];
+    char photo_ids[3][80];   /* photos the StackChan posted during this turn; Muse's replies to them are ours too */
+    int nphotos;
+    int64_t photo_wait_until_us;   /* keep the turn open until Muse has answered about the photo, or this passes */
+    bool photo_replied;
     muse_chat_rejected_t rejected;
     msg_t msgs[MAX_MSGS];
     int nmsgs;
@@ -1861,9 +1879,19 @@ static int find_msg(const char *id)
     return -1;
 }
 
+static bool is_photo_id(const char *id)
+{
+    for (int k = 0; k < s_turn.nphotos; k++) {
+        if (id && id[0] && !strcmp(id, s_turn.photo_ids[k])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool is_user_id(const char *id)
 {
-    return id && id[0] && (!strcmp(id, s_turn.user_ids[0]) || !strcmp(id, s_turn.user_ids[1]));
+    return is_photo_id(id) || (id && id[0] && (!strcmp(id, s_turn.user_ids[0]) || !strcmp(id, s_turn.user_ids[1])));
 }
 
 static bool pending_played(const char *id)
@@ -1896,6 +1924,9 @@ static int bind_msg(const char *id, cJSON *payload)
         return -1;   /* its row, after its turn played it */
     }
     const char *parent = parent_id(payload);
+    if (is_photo_id(parent)) {
+        s_turn.photo_replied = true;
+    }
     /* Once the ack names our message, replies to anything else are someone else's
      * (a late turn's request includes the messages its earlier turns played). */
     if (parent && parent[0] && s_turn.acked && !is_user_id(parent) && find_msg(parent) < 0 &&
@@ -1946,6 +1977,24 @@ static void append_visible(msg_t &m, const char *text, size_t add)
             memcpy(full + used, text, take);
             full[take < add ? whole_chars(full, used + take) : used + take] = '\0';
         }
+#if CONFIG_MUSE_ELEVENLABS_EMOTION
+        if (!m.tag_done) {
+            /* A reply to the StackChan may open with one emotion tag, such as "[excited]". It is spoken as an audio
+             * tag and moves the head, but isn't shown. It can arrive in pieces, so it is checked from the start. */
+            size_t used;
+            int e = muse_emotion_parse(full, &used);
+            m.tag_pending = e < 0;
+            if (e >= 0) {
+                m.tag_done = true;
+            }
+            if (e > 0) {
+                m.emotion = (uint8_t)e;
+                memmove(full, full + used, strlen(full + used) + 1);
+                m.len = strlen(full);
+                return;   /* the tail copy below is only for boards without the full text buffer */
+            }
+        }
+#endif
     }
     m.len += add;
     size_t have = strlen(m.tail);
@@ -2024,6 +2073,9 @@ static void remove_widget_marker(char *text)
  */
 static void show_reply_start(const msg_t &m)
 {
+    if (m.tag_pending) {
+        return;
+    }
     if (!m.len) return;
     char line[EV_TEXT];
     if (s_turn.texts) {
@@ -2581,6 +2633,51 @@ static void on_chat_ack(stream_t *s)
     emit(MUSE_HATCH_EV_SENT, nullptr);
 }
 
+/* The ack to a photo post names the new chat message; Muse's reply to it belongs to the turn that asked for it. */
+static void on_photo_ack(stream_t *s)
+{
+    s->line[s->len] = '\0';
+    cJSON *root = cJSON_Parse(s->line);
+    cJSON *result = cJSON_GetObjectItem(root, "result");
+    cJSON *obj = cJSON_IsObject(result) ? result : root;
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(obj, "message_id"));
+    if (id && s_turn.phase != P_IDLE && !s_turn.text && s_turn.nphotos < 3) {
+        strlcpy(s_turn.photo_ids[s_turn.nphotos++], id, sizeof(s_turn.photo_ids[0]));
+        s_turn.photo_wait_until_us = now_us() + PHOTO_WAIT_US;
+        ESP_LOGI(TAG, "photo posted as message %s", id);
+    } else {
+        ESP_LOGI(TAG, "photo posted%s", id ? "" : " (no message id in the ack)");
+    }
+    cJSON_Delete(root);
+}
+
+/* Posts the JSON body (a chat message with the photo attached as a file) as a new chat message. Takes `json`. */
+/* Room after the "{" of a photo's body for "node_id":"...", (muse_chat_node_field): its longest form, rounded up. */
+#define PHOTO_NODE_PAD 96
+
+static void post_photo(char *json)
+{
+    char node[sizeof("\"node_id\":\"") + MUSE_CHAT_NODE_MAX + 3];
+    size_t node_len = muse_chat_node_field(node, sizeof(node), muse_chat_node_id());
+    if (node_len && node_len <= PHOTO_NODE_PAD) {
+        memcpy(json + 1, node, node_len);   /* the rest of the pad stays spaces, which JSON ignores */
+    }
+    size_t len = strlen(json);
+    bool whole = len <= CHAT_PART;
+    int64_t id = s_connected ? open_stream(K_PHOTO, "POST", "/chat/stream", "application/json", nullptr,
+                                           whole ? json : nullptr, whole) : 0;
+    bool ok = id != 0;
+    for (size_t off = 0; ok && !whole && off < len; off += CHAT_PART) {
+        size_t n = len - off < CHAT_PART ? len - off : CHAT_PART;
+        ok = send_body(id, reinterpret_cast<const uint8_t *>(json) + off, n, off + n == len);
+    }
+    if (!ok) {
+        ESP_LOGW(TAG, "couldn't post the photo");
+        send_reset(id);
+    }
+    free(json);
+}
+
 /* ---- Turn: speech ---- */
 
 #if CONFIG_MUSE_BOARD_WXM_WG1200
@@ -2594,6 +2691,114 @@ static bool has_reply_text(void)
     return false;
 }
 #endif
+
+static void tts_data(const uint8_t *data, size_t len);
+
+static const char EL_KEY[] = CONFIG_MUSE_ELEVENLABS_API_KEY;
+static char s_el_err[64];   /* why the last eleven_fetch failed; shown in the caption */
+
+/* Speaks `text` with ElevenLabs: fetches the whole MP3 (22 kHz, 32 kbps, so
+ * MP3_BUF holds minutes) into tts_data(). Blocks this task for the request;
+ * the Noise connection tolerates seconds (DEAD_US). False on any failure, and
+ * the caller falls back to silent captions.
+ * ponytail: whole-reply fetch, speech starts after generation finishes;
+ * stream the body through decode() for a faster first word. */
+/* One request. *retry is set when trying again could help: ElevenLabs busy (429, 5xx) or the connection dropped. */
+static bool eleven_attempt(const char *url, const char *body, bool *retry)
+{
+    *retry = false;
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.method = HTTP_METHOD_POST;
+    cfg.timeout_ms = 12000;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (!h) {
+        return false;
+    }
+    bool ok = false;
+    int blen = (int)strlen(body);
+    s_turn.mp3_len = 0;
+    esp_http_client_set_header(h, "xi-api-key", EL_KEY);
+    esp_http_client_set_header(h, "Content-Type", "application/json");
+    esp_err_t oe = esp_http_client_open(h, blen);
+    int wn = oe == ESP_OK ? esp_http_client_write(h, body, blen) : -1;
+    int64_t hl = wn == blen ? esp_http_client_fetch_headers(h) : -1;
+    if (oe == ESP_OK && wn == blen && hl >= 0) {
+        int status = esp_http_client_get_status_code(h);
+        if (status == 200) {
+            static uint8_t buf[1024];
+            int n;
+            while ((n = esp_http_client_read(h, (char *)buf, sizeof(buf))) > 0) {
+                tts_data(buf, (size_t)n);
+            }
+            ok = s_turn.mp3_len > 0;
+            if (!ok) snprintf(s_el_err, sizeof(s_el_err), "empty audio");
+            *retry = !ok;
+        } else {
+            snprintf(s_el_err, sizeof(s_el_err), "HTTP %d", status);
+            ESP_LOGW(TAG, "ElevenLabs HTTP %d", status);
+            *retry = status == 429 || status >= 500;
+        }
+    } else {
+        int tc = 0, tf = 0;
+        esp_http_client_get_and_clear_last_tls_error(h, &tc, &tf);
+        snprintf(s_el_err, sizeof(s_el_err), "conn tls%x e%d", tc, esp_http_client_get_errno(h));
+        ESP_LOGW(TAG, "ElevenLabs request failed: %s", s_el_err);
+        *retry = true;
+    }
+    esp_http_client_cleanup(h);
+    return ok;
+}
+
+static bool eleven_fetch(const char *text, int emotion)
+{
+    s_el_err[0] = 0;
+    if (sizeof(EL_KEY) <= 1 || !text[0]) {
+        return false;
+    }
+#if CONFIG_MUSE_ELEVENLABS_EMOTION
+    /* An audio tag in front of the text sets how it is spoken; the caption on screen is the plain text. Muse's own
+     * tag wins; without one, the tone of the first sentence picks a tag. */
+    static const char *const tone_tags[] = { "", "", "[sighs] ", "[curious] ", "[excited] " };   /* by G_NONE .. G_BOUNCE */
+    char tagged[TEXT_MAX + 24];
+    if (emotion > 0) {
+        snprintf(tagged, sizeof(tagged), "[%s] %s", muse_emotion_name(emotion), text);
+    } else {
+        uint8_t tone = muse_head_tone(text);
+        snprintf(tagged, sizeof(tagged), "%s%s", tone < sizeof(tone_tags) / sizeof(tone_tags[0]) ? tone_tags[tone] : "", text);
+    }
+    text = tagged;
+#else
+    (void)emotion;
+#endif
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddStringToObject(j, "text", text);
+    cJSON_AddStringToObject(j, "model_id", CONFIG_MUSE_ELEVENLABS_MODEL);
+    char *body = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    if (!body) {
+        return false;
+    }
+    char url[192];
+    snprintf(url, sizeof(url), "https://api.elevenlabs.io/v1/text-to-speech/%s?output_format=mp3_22050_32",
+             CONFIG_MUSE_ELEVENLABS_VOICE_ID);
+    /* ElevenLabs answers 429 when it's busy; a short wait and another go usually gets through.
+     * Three tries at most: this task also keeps the Muse connection alive (DEAD_US). */
+    bool ok = false, retry = false;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        ok = eleven_attempt(url, body, &retry);
+        if (ok || !retry) {
+            break;
+        }
+        ESP_LOGW(TAG, "ElevenLabs try %d failed, %s", attempt, attempt < 3 ? "retrying" : "giving up");
+        if (attempt < 3) {
+            vTaskDelay(pdMS_TO_TICKS(1500 * attempt));
+        }
+    }
+    free(body);
+    return ok;
+}
 
 static void start_tts(void)
 {
@@ -2642,6 +2847,29 @@ static void start_tts(void)
          * and finishes the message once it's drained.
          */
         m.pcm_start = s_turn.pcm_out;
+#if CONFIG_MUSE_STACKCHAN_HEAD
+        if (m.emotion) {
+            muse_head_gesture_emotion(m.emotion);
+        } else {
+            muse_head_gesture(s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr);
+        }
+#endif
+        s_turn.mp3_len = 0;
+        s_turn.mp3_ended = false;
+        s_turn.kbps = 0;
+        s_turn.down_rate = 0;
+        mp3dec_init(&s_turn.dec);
+        if (s_turn.texts && eleven_fetch(s_turn.texts + i * TEXT_MAX, m.emotion)) {
+            m.pcm_frames = 0;
+            m.tts = TTS_ACTIVE;
+            s_turn.tts_msg = i;
+            s_turn.silent = false;
+            s_turn.mp3_ended = true;
+            ESP_LOGI(TAG, "speaking message %s (%u chars)", m.id, (unsigned)m.len);
+            show_reply_start(m);
+            return;
+        }
+        s_turn.mp3_len = 0;
         /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
          * was kept at reading pace, not stretched over the whole reply's time
          * (the Watcher keeps the rest for review). */
@@ -2775,6 +3003,21 @@ static void decode(void)
             resampler_init(&s_turn.down, info.hz, MIC_RATE);
         }
         size_t n = resample(&s_turn.down, s_pcm, samples, s_pcm16);
+#if CONFIG_MUSE_ELEVENLABS_GAIN_DB > 0
+        {
+            /* Software boost with a soft knee: below 20000 the sample is just scaled, above it the peak bends
+             * toward full scale (tanh) instead of clipping flat. */
+            static const float gain = powf(10.0f, (float)CONFIG_MUSE_ELEVENLABS_GAIN_DB / 20.0f);
+            for (size_t k = 0; k < n; k++) {
+                float v = (float)s_pcm16[k] * gain;
+                float a = fabsf(v);
+                if (a > 20000.0f) {
+                    a = 20000.0f + 12767.0f * tanhf((a - 20000.0f) / 12767.0f);
+                }
+                s_pcm16[k] = (int16_t)(v < 0 ? -a : a);
+            }
+        }
+#endif
         if (s_turn.gen == s_gen.load()) {
             mark(M_AUDIO);
             xStreamBufferSend(s_out, s_pcm16, n * sizeof(int16_t), 0);
@@ -2844,6 +3087,9 @@ static void check_turn(void)
     }
     if (!complete) {
         return;
+    }
+    if (s_turn.nphotos && !s_turn.photo_replied && t < s_turn.photo_wait_until_us) {
+        return;   /* a photo is with Muse: its description is still to come */
     }
     if (t - s_turn.last_event_us < SETTLE_US) {
         return;
@@ -2915,6 +3161,7 @@ static void stream_data(stream_t *s, ConstByteSpan data)
     case K_DICT:
         feed_lines(s, data.data(), data.size(), on_dictation_line);
         break;
+    case K_PHOTO:
     case K_CHAT:
     case K_OPTION_STATE: {
         size_t take = data.size() < s->cap - 1 - s->len ? data.size() : s->cap - 1 - s->len;
@@ -2962,6 +3209,14 @@ static bool stream_end(stream_t *s, bool ok)
 #endif
             turn_fail("MUSE DIDN'T TAKE IT");
         }
+        break;
+    case K_PHOTO:
+        if (ok) {
+            on_photo_ack(s);
+        } else {
+            ESP_LOGW(TAG, "photo post failed");
+        }
+        close_stream(s);
         break;
     case K_TTS:
         tts_end(s, ok);
@@ -3337,6 +3592,19 @@ static void handle(const cmd_t &cmd)
         send_chat(s_option_send->labels[s_option_send->selected], "text", false, body);
         break;
     }
+    case CMD_POST_PHOTO:
+        post_photo(cmd.text);   /* takes the body */
+        break;
+    case CMD_TRANSCRIPT:
+        if (cmd.gen == s_gen.load() && turn_start(cmd.gen, false)) {
+            char msg[1100];
+            snprintf(msg, sizeof(msg), "[StackChan] %s", cmd.text);
+            ESP_LOGI(TAG, "heard: \"%s\"", cmd.text);
+            emit(MUSE_HATCH_EV_HEARD, cmd.text);
+            send_chat(msg, "text", true);   /* a spoken turn: Muse answers short and plain */
+        }
+        free(cmd.text);
+        break;
     }
 }
 
@@ -3655,6 +3923,55 @@ extern "C" void muse_chat_ui_text_turn(char *text)
     }
 }
 #endif
+
+extern "C" void muse_hatch_turn_transcript(const char *text)
+{
+    char *copy = text ? strdup(text) : nullptr;
+    if (!copy) {
+        return;
+    }
+    uint32_t gen = ++s_gen;
+    xStreamBufferReset(s_in);
+    drain_out();
+    cmd_t cmd{ CMD_TRANSCRIPT, gen, copy };
+    if (!s_cmds || xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        free(copy);
+    }
+}
+
+extern "C" bool muse_hatch_post_photo(const uint8_t *jpeg, size_t len)
+{
+    /* The body names this gadget's node at its top level (muse_chat_priv.h). The node is read on the session task,
+     * so the photo's body leaves a run of spaces after "{" (JSON ignores them) and post_photo() writes it there. */
+    static const char HEAD[] = "\"message\":\"[StackChan] Here is the photo you asked me to take (stackchan_photo.jpg). "
+                               "Look at it and answer what you were asked.\",\"output_modality\":\"text\",\"device\":\""
+                               MUSE_CHAT_SPOKEN_DEVICE "\",\"items\":[{\"type\":\"file\","
+                               "\"mime_type\":\"image/jpeg\",\"filename\":\"stackchan_photo.jpg\",\"data_base64\":\"";
+    static const char TAIL[] = "\"}]}";
+    constexpr size_t PAD = PHOTO_NODE_PAD;   /* after "{" */
+    size_t cap = 1 + PAD + sizeof(HEAD) + (len + 2) / 3 * 4 + sizeof(TAIL);
+    char *json = static_cast<char *>(heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!json || !s_cmds || !muse_hatch_configured()) {
+        free(json);
+        return false;
+    }
+    size_t out = 0;
+    json[0] = '{';
+    memset(json + 1, ' ', PAD);
+    memcpy(json + 1 + PAD, HEAD, sizeof(HEAD) - 1);
+    if (mbedtls_base64_encode(reinterpret_cast<unsigned char *>(json) + 1 + PAD + sizeof(HEAD) - 1,
+                              cap - (1 + PAD + sizeof(HEAD)), &out, jpeg, len) != 0) {
+        free(json);
+        return false;
+    }
+    memcpy(json + 1 + PAD + sizeof(HEAD) - 1 + out, TAIL, sizeof(TAIL));
+    cmd_t cmd{ CMD_POST_PHOTO, 0, json };
+    if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        free(json);
+        return false;
+    }
+    return true;
+}
 
 extern "C" void muse_hatch_text_cancel(void)
 {

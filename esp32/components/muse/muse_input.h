@@ -87,6 +87,16 @@ uint32_t muse_input_call_epoch(void);
  * buttons act as if talk were held (no menu, no sleep). From the voice task. */
 void muse_input_note_toggled(bool on);
 
+/* Acts as the talk button going down / up, waking the screen first (muse_remote.c). */
+void muse_input_remote_talk(bool down);
+
+/* Wakes the screen and listens like a held talk button, stopping about 1.4 s after you stop talking (or after
+ * 6 s of nobody talking, or the recording's own 15 s limit). False when it is already listening. */
+bool muse_input_talk_until_quiet(void);
+
+/* Wakes the screen (a touch on the head, say); `why` goes in the log. */
+void muse_input_wake(const char *why);
+
 /*
  * Console '>' lines go to hook first, without the '>'; it returns false for a
  * line that isn't its own. The app sets the SDK token this way

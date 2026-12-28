@@ -33,7 +33,7 @@
 #include "cJSON.h"
 
 #include "esp_heap_caps.h"
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_CORES3_CAMERA
 #include "freertos/idf_additions.h"
 #endif
 #include "esp_random.h"
@@ -90,6 +90,9 @@
 #include "tunnel_relay.h"
 #include "net_discovery.h"
 #include "ota.h"
+#if CONFIG_HOMEHUB_STACKCHAN_IR
+#include "ir_remote.h"
+#endif
 #include "link_pairing.h"
 #include "bug_report.h"
 #include "diagnostic_log.h"
@@ -129,6 +132,10 @@
 #define camera_capture_base64 mosaico_camera_capture
 #endif
 #include "setup_boot.h"
+#if CONFIG_MUSE_CORES3_CAMERA
+#include "muse_camera.h"
+#include "muse_chat.h"
+#endif
 #if CONFIG_MUSE_ENABLED
 #include "muse_glue.h"
 #include "muse_input.h"
@@ -3739,7 +3746,7 @@ static void draw_url_done(const image_fetch_result_t *r, void *user) {
 }
 #endif
 
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_CORES3_CAMERA
 typedef struct {
     noise_ctrl_session_generation_t session_generation;
     char request_id[64];
@@ -3764,6 +3771,23 @@ static void watcher_camera_capture_task(void *arg) {
     char *image = NULL;
     const char *error = NULL;
     cJSON *result = cJSON_CreateObject();
+#if CONFIG_MUSE_CORES3_CAMERA
+    /* Muse can't take thousands of base64 characters from a tool result and open them as a picture, but it opens
+     * files. So the photo goes into the chat as an attached file, and the result says so. */
+    size_t jpeg_len = 0;
+    uint8_t *jpeg = muse_camera_capture_jpeg(&jpeg_len, &error);
+    bool ok = jpeg != NULL;
+    if (ok && !camera_output_ok()) {
+        // The proof went while the camera ran: the frame is discarded unsent.
+        ok = false;
+        error = "camera output needs this connection's token proof";
+    }
+    if (ok && !muse_hatch_post_photo(jpeg, jpeg_len)) {
+        ok = false;
+        error = "the photo couldn't be sent to the chat";
+    }
+    free(jpeg);
+#else
     bool ok = camera_capture_base64(&image, &error);
     if (ok && !camera_output_ok()) {
         // The proof went while the camera ran: the frame is discarded unsent.
@@ -3772,11 +3796,21 @@ static void watcher_camera_capture_task(void *arg) {
         image = NULL;
         error = "camera output needs this connection's token proof";
     }
+#endif
     cJSON_AddBoolToObject(result, "ok", ok);
     if (ok) {
         cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+#if CONFIG_MUSE_CORES3_CAMERA
+        cJSON_AddStringToObject(payload, "format", "jpeg-file-in-chat");
+        cJSON_AddStringToObject(payload, "file", "stackchan_photo.jpg");
+        cJSON_AddStringToObject(payload, "note",
+                                "The photo was posted to this chat as the file stackchan_photo.jpg, in your files "
+                                "folder (the newest stackchan_photo*.jpg); it can take a few seconds to appear. Open "
+                                "that file to see the picture. The photo message also follows as a new chat message.");
+#else
         cJSON_AddStringToObject(payload, "format", "jpeg-base64");
         cJSON_AddStringToObject(payload, "data_base64", image);
+#endif
     } else {
         cJSON *failure = cJSON_AddObjectToObject(result, "error");
         cJSON_AddStringToObject(failure, "code", "camera_capture_failed");
@@ -3787,6 +3821,37 @@ static void watcher_camera_capture_task(void *arg) {
     free(args);
     stack_monitor_record(NULL);
     vTaskDeleteWithCaps(NULL);
+}
+#endif
+
+#if CONFIG_HOMEHUB_STACKCHAN_IR
+typedef struct {
+    noise_ctrl_session_generation_t session_generation;
+    char request_id[64];
+    char name[16];
+} ir_learn_args_t;
+
+static void ir_learn_task(void *arg) {
+    ir_learn_args_t *args = arg;
+    int pulses = 0;
+    esp_err_t err = ir_remote_learn(args->name, 15000, &pulses);
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", err == ESP_OK);
+    if (err == ESP_OK) {
+        cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+        cJSON_AddStringToObject(payload, "name", args->name);
+        cJSON_AddNumberToObject(payload, "pulses", pulses);
+    } else {
+        cJSON *failure = cJSON_AddObjectToObject(result, "error");
+        cJSON_AddStringToObject(failure, "code", err == ESP_ERR_TIMEOUT ? "no_signal" : "ir_failed");
+        cJSON_AddStringToObject(failure, "message",
+                                err == ESP_ERR_TIMEOUT
+                                    ? "no remote signal was received; ask the person to press the button again, closer to the StackChan"
+                                    : esp_err_to_name(err));
+    }
+    noise_ctrl_send_command_result(args->session_generation, args->request_id, result);
+    free(args);
+    vTaskDelete(NULL);
 }
 #endif
 
@@ -4517,7 +4582,45 @@ static cJSON *on_ws_command(
         return mg_face_command(params, request_id, session_generation);
     }
 #endif
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_HOMEHUB_STACKCHAN_IR
+    if (strcmp(command, "ir.learn") == 0 || strcmp(command, "ir.send") == 0) {
+        cJSON *n = params ? cJSON_GetObjectItem(params, "name") : NULL;
+        if (!cJSON_IsString(n) || !ir_remote_name_ok(n->valuestring)) {
+            return command_error("invalid_params", "name must be 1-15 lowercase letters, digits or _");
+        }
+        if (command[3] == 's') {   // ir.send
+            esp_err_t err = ir_remote_send(n->valuestring);
+            if (err == ESP_ERR_NOT_FOUND) return command_error("not_learned", "that button hasn't been learned; use ir.list");
+            if (err != ESP_OK) return command_error("ir_failed", esp_err_to_name(err));
+            cJSON *result = cJSON_CreateObject();
+            cJSON_AddBoolToObject(result, "ok", true);
+            return result;
+        }
+        ir_learn_args_t *args = calloc(1, sizeof(*args));
+        if (!args) return command_error("out_of_memory", "failed to allocate");
+        args->session_generation = session_generation;
+        strncpy(args->request_id, request_id, sizeof(args->request_id) - 1);
+        strncpy(args->name, n->valuestring, sizeof(args->name) - 1);
+        if (xTaskCreate(ir_learn_task, "ir_learn", 6144, args, 4, NULL) != pdPASS) {
+            free(args);
+            return command_error("out_of_memory", "failed to start task");
+        }
+        cJSON *async = cJSON_CreateObject();
+        cJSON_AddBoolToObject(async, "_async", true);
+        return async;
+    }
+    if (strcmp(command, "ir.list") == 0) {
+        char names[160];
+        int count = ir_remote_list(names, sizeof(names));
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+        cJSON_AddStringToObject(payload, "names", names);
+        cJSON_AddNumberToObject(payload, "count", count);
+        return result;
+    }
+#endif
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_CORES3_CAMERA
     if (strcmp(command, "camera.capture") == 0) {
         if (!camera_output_ok()) {
             return command_error("proof_required", "camera output needs this connection's token proof");

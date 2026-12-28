@@ -109,3 +109,6 @@ float muse_audio_level(const int16_t *mono, size_t frames);
 void muse_audio_chirp(int rising);
 /* Two-note "ping" for a reply that just arrived. */
 void muse_audio_notify(void);
+
+/* Cues for taking a photo: shutter 0 is a two-note beep ("about to shoot"), 1 is a camera click. Blocks ~0.1 s. */
+void muse_audio_camera_cue(int shutter);

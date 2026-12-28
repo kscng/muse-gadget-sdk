@@ -105,6 +105,7 @@ set(GADGET_REQUIRES
     # is loaded, so this is unconditional; unused code is not linked.
     esp_driver_i2s
     esp_driver_pcnt
+    esp_driver_rmt
 )
 
 if(CONFIG_MUSE_AVATAR_SYNC)
@@ -203,6 +204,9 @@ if(CONFIG_HOMEHUB_RETERMINAL_SHT4X)
 endif()
 if(CONFIG_HOMEHUB_WAVESHARE_154G_SHTC3)
     list(APPEND GADGET_SRCS "waveshare_154g_shtc3.c")
+endif()
+if(CONFIG_HOMEHUB_STACKCHAN_IR)
+    list(APPEND GADGET_SRCS "ir_remote.c" "ir_pulses.c")
 endif()
 
 if(CONFIG_HOMEHUB_VOICE)

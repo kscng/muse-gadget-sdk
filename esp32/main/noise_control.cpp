@@ -2522,8 +2522,45 @@ static char *build_register_json(void) {
                 nullptr, nullptr);
 #endif
 
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_HOMEHUB_STACKCHAN_IR
+    {
+        cJSON *ir_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(ir_required, "name",
+                              string_param("Button name: 1-15 lowercase letters, digits or _, "
+                                           "for example aircon_on or aircon_off."));
+        add_command(commands, "ir.learn",
+                    "Learn one infrared remote button. Tell the person to point the remote "
+                    "at the StackChan and press that button within 15 seconds; this call "
+                    "waits for it and saves it under `name`. Learn each button the person "
+                    "wants separately (an air conditioner remote sends its whole setting, "
+                    "so on at 25 and off are different buttons).",
+                    ir_required, nullptr);
+        cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "ir.learn"), "timeout_ms", 25000);
+
+        cJSON *ir_send_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(ir_send_required, "name",
+                              string_param("Name of a learned button (see ir.list)."));
+        add_command(commands, "ir.send",
+                    "Send a learned infrared button with the StackChan's IR LED, "
+                    "for example to switch the air conditioner on or off. It must be "
+                    "in range of the unit.",
+                    ir_send_required, nullptr);
+
+        add_command(commands, "ir.list",
+                    "List the learned infrared button names, comma separated.",
+                    nullptr, nullptr);
+    }
+#endif
+
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_CORES3_CAMERA
     add_command(commands, "camera.capture",
+#if CONFIG_MUSE_CORES3_CAMERA
+                "Take one still photo with the StackChan's camera, which looks where its head points. "
+                "Low resolution and fixed focus, best in good light. The photo is not in this result: it is posted "
+                "to the chat as a file named stackchan_photo.jpg (the newest stackchan_photo*.jpg in your files "
+                "folder, a few seconds later), and you open that file to look at it. Only taken when this "
+                "command is explicitly invoked.",
+#else
 #if CONFIG_MUSE_WATCHER_CAMERA
                 "Capture one still JPEG frame from the SenseCAP Watcher camera. "
 #elif CONFIG_MUSE_P4_CSI_CAMERA
@@ -2532,6 +2569,7 @@ static char *build_register_json(void) {
                 "Capture one still JPEG frame from the device camera. "
 #endif
                 "The frame is returned as base64 only when this command is explicitly invoked.",
+#endif
                 nullptr, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "camera.capture"), "timeout_ms", 30000);

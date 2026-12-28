@@ -123,6 +123,12 @@ if(CONFIG_MUSE_ENABLED)
                 list(APPEND srcs "muse_aec.c")
             endif()
         endif()
+        if(CONFIG_MUSE_SCRIBE_STT)
+            list(APPEND srcs "muse_stt.c")
+        endif()
+        if(CONFIG_MUSE_REMOTE)
+            list(APPEND srcs "muse_remote.c")
+        endif()
     else()
         list(APPEND srcs "muse_chat_link.c")   # text replies over Link's session
     endif()
@@ -275,6 +281,12 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "boards/board_seeed_xiao_s3_147.c")
     elseif(CONFIG_MUSE_BOARD_M5STACK_CORES3 OR CONFIG_MUSE_BOARD_M5STACK_CORES3LITE)
         list(APPEND srcs "boards/board_m5stack_cores3.c")
+        if(CONFIG_MUSE_CORES3_CAMERA)
+            list(APPEND srcs "muse_camera.c")
+        endif()
+        if(CONFIG_MUSE_STACKCHAN_HEAD)
+            list(APPEND srcs "muse_head.c" "muse_head_tone.c")
+        endif()
     elseif(CONFIG_MUSE_BOARD_M5STACK_STACKCHAN)
         list(APPEND srcs "boards/board_m5stack_stackchan.c")
     elseif(CONFIG_MUSE_BOARD_M5STACK_CORE2)
@@ -387,7 +399,7 @@ endif()
 set(muse_priv_requires
     muse_restart secure_random
     esp_timer esp_driver_usb_serial_jtag esp_psram nvs_flash esp_pm esp_event esp_netif
-    bt esp-tls mbedtls esp_app_format esp_http_client network_proxy
+    bt esp-tls mbedtls esp_app_format esp_http_client esp_http_server network_proxy
     noise_core noise_device_key_auth minimp3 muse_vstream tinyh264 libvpx_vp8 muse_mirror muse_gadget_ble capabilities_registry
     esp_lcd esp_adc esp_driver_i2s esp_driver_ledc esp_driver_spi esp_driver_uart esp_wifi
     esp_driver_pcnt efuse bootloader_support app_update esp_partition esp_mm
