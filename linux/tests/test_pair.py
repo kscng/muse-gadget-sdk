@@ -29,6 +29,23 @@ from musegadget import pair as pair_module
 from musegadget.pair import PairOutcome, PairResult, SetupWindow, pair
 
 
+@pytest.mark.parametrize("seconds", ["0", "-1"])
+def test_nonpositive_pair_timeout_is_rejected_before_setup(monkeypatch, seconds):
+    monkeypatch.setattr(cli, "pair", lambda **kwargs: pytest.fail("unexpected Bluetooth setup"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["pair", "--timeout", seconds])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(("seconds", "duration"), [
+    (1, "1 second"), (45, "45 seconds"), (60, "1 minute"),
+    (61, "1 minute 1 second"), (90, "1 minute 30 seconds"), (600, "10 minutes"),
+])
+def test_pair_window_displays_exact_duration(seconds, duration, capsys):
+    cli._setup_open(SetupWindow("demo", seconds, has_sdk_token=True))
+    assert capsys.readouterr().out.startswith(f"Setup open for {duration}.")
+
+
 class FakeBleServer:
     def __init__(self, name, *, on_write, on_disconnect):
         self.name = name
@@ -640,7 +657,7 @@ def test_an_adapter_that_turns_on_opens_setup_whatever_other_radios_are_blocked(
 
     assert bus.powered and code == 1
     output = capsys.readouterr()
-    assert output.out.startswith("Setup open for 1 minutes.")
+    assert output.out.startswith("Setup open for 1 minute.")
     assert output.err.endswith("Setup window closed without pairing.\n")
 
 
@@ -659,7 +676,7 @@ def test_setup_opens_on_an_adapter_that_can_serve_it(state, monkeypatch, capsys,
     code, bus = pair_over_bluez(state, monkeypatch, [("hci0", "bluetooth", 1 if first.powered_error else 0, 0)],
                                 adapters={"/org/bluez/hci0": first, "/org/bluez/hci1": second})
 
-    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minutes.")
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
     chosen, other = (first, second) if used == 0 else (second, first)
     assert chosen.powered and chosen.alias and not other.alias
     if used == 1:
@@ -670,7 +687,7 @@ def test_setup_opens_on_an_adapter_still_publishing_its_le_manager(state, monkey
     attached = FakeAdapter(le=False)   # BlueZ publishes Adapter1 before LEAdvertisingManager1
     code, _ = pair_over_bluez(state, monkeypatch, adapters={"/org/bluez/hci0": attached})
 
-    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minutes.")
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
     assert attached.powered and attached.alias
 
 
@@ -678,7 +695,7 @@ def test_setup_prefers_an_adapter_still_starting_to_one_with_no_advertising_slot
     starting, full = FakeAdapter(le=False), FakeAdapter(powered=True, slots=0)
     code, _ = pair_over_bluez(state, monkeypatch, adapters={"/org/bluez/hci0": starting, "/org/bluez/hci1": full})
 
-    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minutes.")
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
     assert starting.powered and starting.alias and not full.alias
 
 
@@ -686,7 +703,7 @@ def test_with_no_adapter_advertising_yet_setup_takes_them_in_bluez_order(state, 
     starting, classic = FakeAdapter(le=False), FakeAdapter(le=False, powered=True)   # being on says nothing of LE
     code, _ = pair_over_bluez(state, monkeypatch, adapters={"/org/bluez/hci0": starting, "/org/bluez/hci1": classic})
 
-    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minutes.")
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
     assert starting.powered and starting.alias and not classic.alias
 
 
@@ -695,7 +712,7 @@ def test_a_blocked_adapter_doesnt_hide_one_still_starting(state, monkeypatch, ca
     code, _ = pair_over_bluez(state, monkeypatch, [("hci1", "bluetooth", 1, 0)],
                               adapters={"/org/bluez/hci0": starting, "/org/bluez/hci1": blocked})
 
-    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minutes.")
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
     assert starting.powered and starting.alias
 
 
@@ -716,7 +733,7 @@ def test_setup_looks_again_when_the_adapters_it_listed_fail(state, monkeypatch, 
     code, _ = pair_over_bluez(state, monkeypatch, adapters={"/org/bluez/hci0": starting,
                                                             "/org/bluez/hci1": unplugged})
 
-    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minutes.")
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
     assert starting.powered and starting.alias
 
 
