@@ -10,6 +10,7 @@
 #include "muse_head.h"
 #include "muse_head_tone.h"
 #include "muse_body_power.h"
+#include "muse_mic_ring.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -65,6 +66,7 @@
 
 #define TOUCH_ADDR 0x68
 #define PROX_ADDR 0x23        /* LTR-553 proximity / ambient light, below the screen */
+#define PET_HOLD_US 400000     /* shorter readings are the strip firing on its own */
 #define PURR_AFTER_US 1500000 /* a touch held this long is petting, not a tap */
 #define BODY_TICK_MS 50
 
@@ -151,7 +153,7 @@ static uint32_t rgb_of(float r, float g, float b)
     return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
-/* Muse's colour while it's held, else upstream's status colours: blue listening, purple thinking, turquoise speaking. */
+/* Upstream's status colours, or Muse's colour while it's held: blue listening, purple thinking, turquoise speaking. */
 static void leds_update(muse_mode_t mode)
 {
     static uint32_t shown;
@@ -167,11 +169,11 @@ static void leds_update(muse_mode_t mode)
     taskEXIT_CRITICAL(&s_light_lock);
     if (mode == MUSE_MODE_OFF) {
         c = 0;
-    } else if (held) {
-        c = colour;
-    } else if (mode == MUSE_MODE_LISTENING) {
+    } else if (mode == MUSE_MODE_LISTENING) {   /* over a held colour: blue is how you see the mic is on */
         float p = 0.6f + 0.4f * sinf(t * 3.5f);
         c = rgb_of(0, 25 * p, 90 * p);
+    } else if (held) {
+        c = colour;
     } else if (mode == MUSE_MODE_THINKING) {
         float p = 0.5f + 0.5f * sinf(t * 4.0f);
         c = rgb_of(70 * p, 15 * p, 75 * p);
@@ -310,7 +312,7 @@ static void gesture_pose(uint8_t g, float tg, float *yaw, float *pitch)
 static void body_task(void *arg)
 {
     (void)arg;
-    bool was_touched = false;
+    bool was_touched = false, petted = false;
     int64_t touch_since = 0, prox_at_us = 0, prox_log_us = 0, prox_ready_us = 0, prox_probe_us = 0;
     float baseline = -1;
     int near_count = 0;
@@ -321,6 +323,14 @@ static void body_task(void *arg)
         int64_t now = esp_timer_get_time();
         if (touched && !was_touched) {
             touch_since = now;
+        }
+        if (!touched) {
+            if (was_touched && !petted) {
+                ESP_LOGI(TAG, "touch of %d ms ignored", (int)((now - touch_since) / 1000));
+            }
+            petted = false;
+        } else if (!petted && now - touch_since >= PET_HOLD_US) {
+            petted = true;
             ESP_LOGI(TAG, "petted (zones %u)", (unsigned)(tv & 0x3F));
             muse_input_wake("pet");
             muse_state_make_happy();
@@ -446,18 +456,28 @@ static void head_task(void *arg)
         } else if (mode == MUSE_MODE_SPEAKING && secs >= 1.6f) {
             s_gesture = G_NONE;   /* spent; the head goes back to nodding along */
         }
+        const char *why = "rest";
         if (happy > 0) {
+            why = "happy bounce";
             float tt = esp_timer_get_time() / 1e6f;
             yaw = 8 * sinf(tt * 7.0f) * happy;
             pitch = PITCH_REST + 6 * fabsf(sinf(tt * 9.0f)) * happy;
         } else if (s_purr && mode == MUSE_MODE_IDLE) {   /* being petted: a slow contented sway */
+            why = "petting sway";
             float tt = esp_timer_get_time() / 1e6f;
             yaw = 3 * sinf(tt * 0.9f);
             pitch = 10 + 2 * sinf(tt * 0.6f);
         } else if (gesture && mode == MUSE_MODE_SPEAKING && secs < 1.6f) {
+            why = "reply gesture";
             gesture_pose(gesture, secs, &yaw, &pitch);
         } else {
             pose(mode, secs, muse_state_level(), &yaw, &pitch);
+            why = mode == MUSE_MODE_THINKING ? "thinking" : mode == MUSE_MODE_SPEAKING ? "speaking" : "rest";
+        }
+        static const char *last_why;
+        if (why != last_why) {   /* so a log shows what moved it */
+            last_why = why;
+            ESP_LOGI(TAG, "move: %s (mode %d, yaw %d, pitch %d)", why, (int)mode, (int)yaw, (int)pitch);
         }
 
         if (fabsf(yaw - last_yaw) > 0.5f || fabsf(pitch - last_pitch) > 0.5f) {
@@ -517,6 +537,9 @@ esp_err_t muse_head_init(i2c_master_bus_handle_t bus)
         s_leds = s_leds && leds_write(0);
     }
     ESP_LOGI(TAG, "LEDs %s", s_leds ? "ready" : "off");
+    if (s_leds) {
+        muse_mic_ring_hide();   /* the blue LEDs stand in for the screen's red frame */
+    }
 
     uart_config_t uc = {
         .baud_rate = SERVO_BAUD,

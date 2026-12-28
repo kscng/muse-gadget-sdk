@@ -25,7 +25,7 @@ mkdir -p "$B"
 touch "$S"
 chmod 600 "$S"
 # Drop earlier values of everything written below, then append the current ones.
-sed -i '' -E '/^(# )?CONFIG_(GADGET_SDK_TOKEN|MUSE_(CJK_FONT|STACKCHAN|CORES3_CAMERA|REMOTE|ELEVENLABS_API_KEY|ELEVENLABS_VOICE_ID|ELEVENLABS_GAIN_DB|ELEVENLABS_EMOTION|SCRIBE|MIC_BOOST)|HOMEHUB_(STACKCHAN_IR|IR_)|MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE)/d' "$S"
+sed -i '' -E '/^(# )?CONFIG_(GADGET_SDK_TOKEN|SPIRAM_MALLOC_ALWAYSINTERNAL|HOMEHUB_SETUP_TASKS_IN_PSRAM|MUSE_(STACKS_IN_PSRAM|AVATAR_SYNC|AVATAR_CROP|STATIC_BUFFERS_IN_PSRAM|CJK_FONT|STACKCHAN|CORES3_CAMERA|REMOTE|ELEVENLABS_API_KEY|ELEVENLABS_VOICE_ID|ELEVENLABS_GAIN_DB|ELEVENLABS_EMOTION|SCRIBE|MIC_BOOST)|HOMEHUB_(STACKCHAN_IR|IR_)|MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE)/d' "$S"
 {
   echo "CONFIG_GADGET_SDK_TOKEN=\"$TOKEN\""
   # The head: servos, petting, gestures, and the hand-near trigger. The zero positions are per unit (see README).
@@ -36,6 +36,16 @@ sed -i '' -E '/^(# )?CONFIG_(GADGET_SDK_TOKEN|MUSE_(CJK_FONT|STACKCHAN|CORES3_CA
   echo 'CONFIG_MUSE_STACKCHAN_PITCH_ZERO=579'
   # Photos on request. (The experimental IR remote is left out: it never saw a signal on this unit.)
   echo 'CONFIG_MUSE_CORES3_CAMERA=y'
+  # Settings > Avatar > My Muse shows the paired Muse's own avatar. The sync wants 48 KB of internal RAM free, so the
+  # renderer's and audio's static buffers (about 17 KB) go to PSRAM.
+  echo 'CONFIG_MUSE_AVATAR_SYNC=y'
+  echo 'CONFIG_MUSE_AVATAR_CROP_PCT=38'       # head and collar of a full-body avatar; 100 shows all of it
+  echo 'CONFIG_MUSE_AVATAR_CROP_TOP_PCT=1'
+  echo 'CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y'
+  # The same, as upstream's Waveshare 2.06 does it: without these the sync sees under 48 KB while it asks Muse.
+  echo 'CONFIG_MUSE_STACKS_IN_PSRAM=y'
+  echo 'CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y'
+  echo 'CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024'
   # Chinese captions: GNU Unifont covers every ideograph, including Cantonese ones outside GB2312 (Noto would not).
   echo 'CONFIG_MUSE_CJK_FONT=y'
   # Speech: the quiet-speech boost always; ElevenLabs voice and transcription when a key is given.

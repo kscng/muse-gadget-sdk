@@ -10,6 +10,9 @@
  * limitations under the License.
  */
 #include "muse_avatar_render.h"
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
 
 /* Five fraction bits fit between the packed RGB565 lanes without carrying
  * blue into red. This avoids float math and per-pixel division on the S3. */
@@ -45,8 +48,19 @@ bool muse_avatar_blit_alpha_transform(const muse_avatar_pixels_t *image,const ui
        t->zoom_x<900 || t->zoom_x>1000 || t->zoom_y<900 || t->zoom_y>1000 ||
        t->offset_y < -32 || t->offset_y>32 || t->filter<MUSE_AVATAR_NEAREST ||
        t->filter>MUSE_AVATAR_FAST_SMOOTH)return false;
-    const int source_w=image->width,source_h=image->height;
+    const int stride=image->width;
+    int source_w=image->width,source_h=image->height;
     const uint16_t *pixels=image->pixels;
+#if defined(CONFIG_MUSE_AVATAR_CROP_PCT) && CONFIG_MUSE_AVATAR_CROP_PCT < 100
+    /* Show only a square of the picture, centred across: a head, of a full-body avatar. */
+    int side=(source_w<source_h?source_w:source_h)*CONFIG_MUSE_AVATAR_CROP_PCT/100;
+    if(side>0) {
+        int crop_y=source_h*CONFIG_MUSE_AVATAR_CROP_TOP_PCT/100;
+        if(crop_y>source_h-side)crop_y=source_h-side;
+        pixels+=(size_t)crop_y*stride+(source_w-side)/2;
+        source_w=source_h=side;
+    }
+#endif
     int longest=source_w>source_h?source_w:source_h;
     int w=source_w*(canvas_px*t->zoom_x/1000)/longest;
     int h=source_h*(canvas_px*t->zoom_y/1000)/longest;
@@ -68,15 +82,15 @@ bool muse_avatar_blit_alpha_transform(const muse_avatar_pixels_t *image,const ui
         for(int x=stop+1;x<=x1;x++)row[x-x0]=background;
         if(t->filter==MUSE_AVATAR_NEAREST) {
             int sy=(y-top)*source_h/h;
-            const uint16_t *source=pixels+(size_t)sy*source_w;
-            for(int x=start;x<=stop;x++)row[x-x0]=sample(source,(x-left)*source_w/w,pixels,alpha,background);
+            const uint16_t *source=pixels+(size_t)sy*stride;
+            for(int x=start;x<=stop;x++)row[x-x0]=sample(source,(x-left)*source_w/w,image->pixels,alpha,background);
             continue;
         }
         int fy=(y-top)*step_y+step_y/2-32768;
         if(fy<0)fy=0;
         if(fy>max_y)fy=max_y;
         int sy=fy>>16,sy1=sy+1<source_h?sy+1:sy;
-        const uint16_t *upper=pixels+(size_t)sy*source_w,*lower=pixels+(size_t)sy1*source_w;
+        const uint16_t *upper=pixels+(size_t)sy*stride,*lower=pixels+(size_t)sy1*stride;
         unsigned wy=((unsigned)fy>>11)&31u;
         int fx=(start-left)*step_x+step_x/2-32768;
         if(t->filter==MUSE_AVATAR_FAST_SMOOTH) {
@@ -90,11 +104,11 @@ bool muse_avatar_blit_alpha_transform(const muse_avatar_pixels_t *image,const ui
                 unsigned wx=((unsigned)sx_fp>>11)&31u;
                 bool mix_x=wx>=8 && wx<24;
                 if(wx>=24)sx=sx1;
-                uint16_t a=mix_x?average(sample(upper,sx,pixels,alpha,background),sample(upper,sx1,pixels,alpha,background)):
-                    sample(upper,sx,pixels,alpha,background);
+                uint16_t a=mix_x?average(sample(upper,sx,image->pixels,alpha,background),sample(upper,sx1,image->pixels,alpha,background)):
+                    sample(upper,sx,image->pixels,alpha,background);
                 if(mix_y) {
-                    uint16_t b=mix_x?average(sample(lower,sx,pixels,alpha,background),sample(lower,sx1,pixels,alpha,background)):
-                        sample(lower,sx,pixels,alpha,background);
+                    uint16_t b=mix_x?average(sample(lower,sx,image->pixels,alpha,background),sample(lower,sx1,image->pixels,alpha,background)):
+                        sample(lower,sx,image->pixels,alpha,background);
                     a=average(a,b);
                 }
                 row[x-x0]=a;
@@ -105,8 +119,8 @@ bool muse_avatar_blit_alpha_transform(const muse_avatar_pixels_t *image,const ui
             int sx_fp=fx<0?0:fx>max_x?max_x:fx;
             int sx=sx_fp>>16,sx1=sx+1<source_w?sx+1:sx;
             unsigned wx=((unsigned)sx_fp>>11)&31u;
-            uint16_t a=blend(sample(upper,sx,pixels,alpha,background),sample(upper,sx1,pixels,alpha,background),wx);
-            uint16_t b=blend(sample(lower,sx,pixels,alpha,background),sample(lower,sx1,pixels,alpha,background),wx);
+            uint16_t a=blend(sample(upper,sx,image->pixels,alpha,background),sample(upper,sx1,image->pixels,alpha,background),wx);
+            uint16_t b=blend(sample(lower,sx,image->pixels,alpha,background),sample(lower,sx1,image->pixels,alpha,background),wx);
             row[x-x0]=blend(a,b,wy);
         }
     }

@@ -39,11 +39,19 @@ int muse_mic_ring_width(int width, int height)
     return w < 2 ? 2 : w;
 }
 
+static bool s_ring_hidden;
+
+void muse_mic_ring_hide(void)
+{
+    s_ring_hidden = true;
+    s_ring_px = 0;   /* no row has ring pixels */
+}
+
 void muse_mic_ring_init(int width, int height, bool round, int corner_px)
 {
     s_ring_w = width;
     s_ring_h = height;
-    s_ring_px = muse_mic_ring_width(width, height);
+    s_ring_px = s_ring_hidden ? 0 : muse_mic_ring_width(width, height);
     s_ring_round = round;
     muse_mic_ring_set_corner(corner_px);
 }

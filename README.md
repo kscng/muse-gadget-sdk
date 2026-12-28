@@ -19,8 +19,10 @@ described below, and in detail in [stackchan/README.md](stackchan/README.md). I 
 - **Hands-free.** Hold your hand near the screen, or click an app on my Mac, and it wakes, beeps and listens.
   It stops about a second and a half after I stop talking, judged against the room's own noise, so a fan doesn't
   fool it.
-- **It moves.** The head glances around, sways while thinking, nods while speaking, and its gesture follows the
-  reply: a question tilts, "yes" nods, "no" shakes, good news bounces. Petting the top of its head makes it purr.
+- **It moves.** The head sways while thinking, nods while speaking, and its gesture follows the reply: a question
+  tilts, "yes" nods, "no" shakes, good news bounces. Petting the top of its head makes it purr.
+- **It lights up.** Blue while listening, purple while thinking, turquoise while speaking, or a colour Muse picks.
+- **It looks like your Muse.** The screen shows your Muse's own avatar, cropped to the head.
 - **It has moods.** Muse starts each reply with an emotion tag (excited, sad, curious, laughs, sighs and so on).
   The voice is spoken that way, the tag stays off the screen, and the head matches: bounce, shake, droop or tilt.
 - **It can see.** One photo on request, from my Mac or when I ask Muse. A beep warns me and a click marks the shot.
@@ -40,14 +42,15 @@ head gestures ◀─ reply tone          camera ◀─ Muse asks for a photo
 
 ## What didn't work
 
-- The 12 LEDs on the body stayed dark, although the chip accepted every command and M5Stack's own start-up sequence
-  is identical, so I removed that code.
 - The infrared receiver never saw my remote, so learning an air-conditioner remote is unfinished (the code is
   there, marked experimental).
 - Photos can show a torn band across the picture, and are dark in a dark room.
+- The hand and touch sensors have sometimes set the head moving with nothing near.
 
 ## Things I learned the hard way
 
+- The LEDs stayed dark until one more pin on the body's expander was set up, although the chip had accepted every
+  command.
 - ElevenLabs' certificate chain ends at the old GlobalSign root, which ESP-IDF's built-in list lacks, so HTTPS
   failed until I added that root (it expires in January 2028).
 - The microphone gain was already at the chip's maximum, so "more sensitive" had to be done in software.
@@ -67,5 +70,4 @@ your own backup (the guide says how).
 
 Meta's Muse Gadget SDK (Apache-2.0), M5Stack's [StackChan-BSP](https://github.com/m5stack/StackChan-BSP) (MIT, used
 as a reference for the hardware), Espressif's ESP-IDF, and ElevenLabs for voice and transcription. My additions
-follow the SDK's Apache-2.0 licence. The avatar is not included: your Muse draws its own, and mine is a third-party
-character.
+follow the SDK's Apache-2.0 licence. No avatar art is included: the StackChan downloads it from your own Muse.

@@ -60,6 +60,10 @@ void muse_mic_ring_init(int width, int height, bool round, int corner_px);
 
 /* Capture started (true) or stopped (false), from any task; cheap and
  * idempotent: a change bumps the generation and calls the listener. */
+/* Never draws the ring: for a board with its own mic light (the StackChan's head LEDs). muse_mic_ring_on() still
+ * says whether the mic is capturing. */
+void muse_mic_ring_hide(void);
+
 void muse_mic_ring_set(bool on);
 bool muse_mic_ring_on(void);
 uint32_t muse_mic_ring_generation(void);   /* changes on every on/off */

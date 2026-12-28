@@ -33,6 +33,21 @@ menu "Muse"
             default and can be selected without restarting. Requires PSRAM
             for bounded image decoding. Initially validated on the 1.75C.
 
+    config MUSE_AVATAR_CROP_PCT
+        int "Show this much of the personal avatar (percent)"
+        depends on MUSE_AVATAR_SYNC
+        range 20 100
+        default 100
+        help
+            Below 100, only a square this share of the picture's width is
+            shown, centred across and enlarged: a full-body avatar's head.
+
+    config MUSE_AVATAR_CROP_TOP_PCT
+        int "Where that square starts, from the top (percent)"
+        depends on MUSE_AVATAR_SYNC
+        range 0 80
+        default 0
+
     config MUSE_AVATAR_WHITE_MATTE
         bool "Remove uniform white personal-avatar backgrounds (experimental)"
         depends on MUSE_AVATAR_SYNC
