@@ -22,7 +22,7 @@ import os
 import sys
 
 from musegadget import __version__, config, doctor, identity, tls
-from musegadget.pair import SETUP_WINDOW_S, PairOutcome, SetupWindow, pair
+from musegadget.pair import SETUP_WINDOW_S, BluetoothUnavailable, PairOutcome, SetupWindow, pair
 
 log = logging.getLogger("musegadget")
 
@@ -32,17 +32,36 @@ EXIT_TRUST_STORE = 78
 WAKE_SPEECH_TIMEOUT = 5.0
 
 
+def _pair_timeout(value: str) -> int:
+    seconds = int(value)
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("setup timeout must be positive")
+    return seconds
+
+
 def _setup_open(window: SetupWindow) -> None:
     if not window.has_sdk_token:
         print("No SDK token yet. Get one at gadgets.muse.ai and run "
               "`bash install.sh --sdk-token mgst_…`; gadgets without one will stop pairing.",
               file=sys.stderr)
-    print(f"Setup open for {window.timeout_s // 60} minutes. In the Muse app, add a device")
+    print("Security warning\n"
+          "Pairing gives Muse the permissions of the configured Linux account.\n"
+          "By default, Muse can run commands and read, write or delete files on\n"
+          "this computer without asking each time. This can expose private data\n"
+          "or cause data loss. Only pair with a Muse you trust.", file=sys.stderr, flush=True)
+    minutes, seconds = divmod(window.timeout_s, 60)
+    duration = " ".join(f"{n} {unit}" + ("s" if n != 1 else "")
+                        for n, unit in ((minutes, "minute"), (seconds, "second")) if n)
+    print(f"Setup open for {duration}. In the Muse app, add a device")
     print(f"and choose {window.ble_name}.")
 
 
 def cmd_pair(args: argparse.Namespace) -> int:
-    result = pair(on_open=_setup_open, force=args.force, timeout_s=args.timeout)
+    try:
+        result = pair(on_open=_setup_open, force=args.force, timeout_s=args.timeout)
+    except BluetoothUnavailable as exc:
+        print(exc, file=sys.stderr)
+        return 1
     if result.outcome is PairOutcome.PAIRED:
         print("Paired.")
         return 0
@@ -190,6 +209,16 @@ def cmd_send_user_msg(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mic_threshold(value: str) -> int:
+    try:
+        threshold = int(value)
+    except ValueError:
+        threshold = -1
+    if not 0 <= threshold <= 32767:
+        raise argparse.ArgumentTypeError("must be an integer from 0 to 32767")
+    return threshold
+
+
 def cmd_voice_call(args: argparse.Namespace) -> int:
     import asyncio
     import signal
@@ -209,11 +238,20 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
     if not args.live and not (args.in_wav and args.out_wav):
         print("WAV mode requires --in-wav and --out-wav.", file=sys.stderr)
         return 2
+    if args.mic_stats and (args.video_out or args.video_player):
+        print("--mic-stats is only available for voice-only calls.", file=sys.stderr)
+        return 2
     if ((args.wake_model or args.wake_sensitivity != "default" or args.wake_timeout)
             and not args.wake_word):
         print("Wake-word options require --wake-word.", file=sys.stderr)
         return 2
-    pairing = config.load_json(config.PAIRING_FILE)
+    state, pairing = config.pairing_state()
+    if state == config.REJECTED:
+        print("The Muse removed this device; run `musegadget pair` to set it up again.", file=sys.stderr)
+        return 1
+    if state == config.UNCLEAR:
+        print("Couldn't read the pairing or whether the Muse removed this device; try again.", file=sys.stderr)
+        return 1
     if not pairing or not pairing.get("access_token"):
         print("Not paired; run `musegadget pair` first.", file=sys.stderr)
         return 1
@@ -227,8 +265,9 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
     logging.getLogger("websockets").setLevel(logging.WARNING)
 
     async def invoke(audio, source):
-        current_pairing = config.load_json(config.PAIRING_FILE)
-        if not current_pairing or not current_pairing.get("access_token"):
+        current_state, current_pairing = config.pairing_state()
+        if (current_state not in (config.VALID, config.INVALID) or not current_pairing
+                or not current_pairing.get("access_token")):
             raise ConnectionError("paired device credentials are no longer available")
         # This call's pairing names the id its tokens are for (a pair --force
         # meanwhile may have replaced the one this command started with).
@@ -273,7 +312,7 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
                     # their idle timer.)
                     options["speech_timeout"] = WAKE_SPEECH_TIMEOUT
                     options["speech_after_bytes"] = getattr(source, "preroll_bytes", 0)
-                call = VoiceCall(session, **options)
+                call = VoiceCall(session, collect_mic_stats=args.mic_stats, **options)
             else:
                 from musegadget.video_call import VideoCall
 
@@ -291,6 +330,12 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
                 if not args.live or call.cleanup_error is not None:
                     raise
                 return "capture_backlog"
+            finally:
+                if args.mic_stats:
+                    stats = call.mic_stats
+                    print(f"Mic: {stats.sent_seconds:.3f} s sent, "
+                          f"{stats.muted_seconds:.3f} s muted by threshold ({stats.muted_fraction:.1%}), "
+                          f"{stats.below_threshold_frames} frame(s) below threshold.", file=report)
         finally:
             stop.set()
             try:
@@ -447,7 +492,7 @@ def _video_output(args: argparse.Namespace):
 
 def cmd_info(args: argparse.Namespace) -> int:
     ident = identity.load_or_create()
-    pairing = config.load_json(config.PAIRING_FILE)
+    state, pairing = config.pairing_state()
     try:
         token = config.sdk_token()
         sdk_token, hint = config.sdk_token_fingerprint(token), config.sdk_token_hint(token)
@@ -456,11 +501,19 @@ def cmd_info(args: argparse.Namespace) -> int:
     paired_with = (pairing or {}).get("sdk_token_hint")
     problem = None if pairing is None else config.pairing_problem(pairing)
     print(f"version:   {__version__}")
-    print(f"node id:   {ident.node_id}{'' if pairing and problem is None else ' (when paired)'}")
+    print(f"node id:   {ident.node_id}{'' if state == config.VALID else ' (when paired)'}")
     print(f"BLE name:  {ident.ble_name}")
     print(f"SDK token: {sdk_token}")
-    if pairing is None:
-        print("paired:    no")
+    if state == config.REJECTED:
+        print("paired:    no. The Muse removed this device; run `musegadget pair` to set it up again.")
+    elif state == config.UNCLEAR:
+        print("paired:    can't tell; the pairing or its removal mark can't be read")
+    elif pairing is None:
+        if config.held_pairing() is not None:
+            print("paired:    no. The Muse refused the device token after a token rotation was cut short; "
+                  "run `musegadget pair` to set up again.")
+        else:
+            print("paired:    no")
     elif problem is not None:
         print(f"paired:    no. {problem} Run `musegadget pair --force` to pair again.")
     elif paired_with is not None and paired_with != hint:
@@ -490,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     pair_parser = sub.add_parser("pair", help="open Bluetooth setup so the Muse app can pair")
-    pair_parser.add_argument("--timeout", type=int, default=SETUP_WINDOW_S,
+    pair_parser.add_argument("--timeout", type=_pair_timeout, metavar="SECONDS", default=SETUP_WINDOW_S,
                              help="seconds to keep setup open (default: %(default)s)")
     pair_parser.add_argument("--force", action="store_true", help="pair even if already paired")
     pair_parser.set_defaults(func=cmd_pair)
@@ -528,8 +581,10 @@ def main(argv: list[str] | None = None) -> int:
     voice.add_argument("--out-wav", help="write played reply audio to this WAV")
     voice.add_argument("--live", action="store_true", help="use microphone and speaker (requires [voice])")
     voice.add_argument("--full-duplex", action="store_true", help="disable speaker mic gating; use headphones")
-    voice.add_argument("--mic-threshold", type=int, default=0,
+    voice.add_argument("--mic-threshold", type=_mic_threshold, default=0,
                        help="optional RMS mic gate, 0 disables it (range 0–32767)")
+    voice.add_argument("--mic-stats", action="store_true",
+                       help="report how much input --mic-threshold muted after each voice-only call")
     voice.add_argument("--idle-timeout", type=positive_seconds, default=45,
                        help="hang up after this many inactive seconds (default: %(default)s)")
     voice.add_argument("--overall-timeout", type=positive_seconds, default=300,

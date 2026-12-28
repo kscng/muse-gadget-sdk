@@ -19,7 +19,7 @@ import test from "node:test";
 const { installFlasherHooks } = await import(new URL("../flasher-hooks.js", import.meta.url));
 const MB = 1024 * 1024;
 
-function fixture({ minFlashBytes = 4 * MB, size = MB, failures = 0, erase = true } = {}) {
+function fixture({ minFlashBytes = 4 * MB, size = MB, failures = 0, erase = true, dialog, beforeChange } = {}) {
   const calls = { reads: 0, erases: [], writes: [], installed: [], erasing: 0 };
   // The page's selection; a test may change its minimum later.
   const selection = { usb: null, minFlashBytes, erase };
@@ -33,6 +33,8 @@ function fixture({ minFlashBytes = 4 * MB, size = MB, failures = 0, erase = true
     getSelection: () => selection,
     onInstalled: (installedPort) => calls.installed.push(installedPort),
     onErase: () => calls.erasing++,
+    beforeChange,
+    dialog,
   });
   const loader = {
     DETECTED_FLASH_SIZES: { 0x14: "1MB" },
@@ -173,6 +175,8 @@ async function dialogFixture(erase, { manifest = {}, ...options } = {}) {
       this._state = "INSTALL";
       this._installErase = eraseIt;
     }
+    async _confirmInstall() { this.installs = (this.installs ?? 0) + 1; }
+    _closeDialog() { this.closing = true; }
   }
   Object.defineProperty(Dialog.prototype, "_state", {
     configurable: true,
@@ -227,4 +231,98 @@ test("the check uses the minimum of the manifest the dialog installs", async () 
   await loader.eraseFlash();
   await assert.rejects(loader.writeFlash({}), /needs 16 MB.*has 4 MB/);
   assert.deepEqual([calls.erases, calls.writes], [[], []]);
+});
+
+test("a cached manifest without checksums cannot erase a working image", async () => {
+  const manifest = { min_flash_bytes: MB, builds: [{ parts: [{ offset: 0, path: "old.bin" }] }] };
+  const dialog = await dialogFixture(true, { size: 16 * MB, manifest });
+  dialog._startInstall(true);
+  const { calls, loader } = dialog.hooks;
+  loader.flashMd5sum = async () => "a".repeat(32);
+  await loader.eraseFlash();
+  await assert.rejects(loader.writeFlash({ fileArray: [{ address: 0, data: new Uint8Array(3) }] }), /manifest/);
+  assert.deepEqual([calls.erases, calls.erasing, calls.writes, calls.installed], [[], 0, [], []]);
+});
+
+test("report installed only after all written regions match their loader checksums", async () => {
+  const parts = [0, 65536].map((offset, i) => ({ offset, bytes: 3, flash_md5: String(i).repeat(32) }));
+  const files = parts.map(({ offset }) => ({ address: offset, data: new Uint8Array(3) }));
+  const dialog = await dialogFixture(true, { size: 16 * MB, manifest: { min_flash_bytes: MB, builds: [{ parts }] } });
+  dialog._startInstall(false);
+  const { calls, loader } = dialog.hooks;
+  const ranges = [];
+  loader.flashMd5sum = async (address, size) => {
+    ranges.push([address, size]);
+    return parts.find((p) => p.offset === address).flash_md5;
+  };
+  await assert.rejects(loader.writeFlash({ fileArray: files.slice(1) }), /manifest/);
+  await assert.rejects(loader.writeFlash({ fileArray: files.toReversed() }), /manifest/);
+  assert.equal(calls.writes.length, 0);
+  await loader.writeFlash({ fileArray: files });
+  assert.deepEqual(ranges, [[0, 3], [65536, 3]]);
+  assert.equal(calls.installed.length, 1);
+  loader.flashMd5sum = async () => parts[0].flash_md5;
+  await assert.rejects(loader.writeFlash({ fileArray: files }), /differs/);
+  loader.flashMd5sum = async () => { throw Error("disconnected"); };
+  await assert.rejects(loader.writeFlash({ fileArray: files }), /did not return/);
+  assert.equal(calls.installed.length, 1);
+  assert.equal(calls.writes.length, 3);
+});
+
+test("the dialog's install runs only when the page's beforeInstall doesn't say no", async () => {
+  let answer = false;
+  const asked = [];
+  const dialog = await dialogFixture(true, { dialog: { beforeInstall: async (d) => { asked.push(d); return answer; } } });
+  await dialog._confirmInstall();
+  assert.equal(dialog.installs, undefined, "false: no install");
+  answer = true;
+  await dialog._confirmInstall();
+  answer = undefined;
+  await dialog._confirmInstall();
+  assert.equal(dialog.installs, 2, "true or nothing: the install runs");
+  assert.deepEqual(asked, [dialog, dialog, dialog], "beforeInstall gets the dialog");
+});
+
+test("the page hears the dialog start to close, and every change of its screen", async () => {
+  const heard = [];
+  const dialog = await dialogFixture(true, {
+    dialog: {
+      onClosing: (d) => heard.push(["closing", d === dialog, d.closing ?? false]),
+      onDialogState: (d, state) => heard.push(["state", d === dialog, state]),
+    },
+  });
+  dialog.clickInstall();
+  dialog._state = "DASHBOARD";
+  dialog._closeDialog();
+  assert.deepEqual(heard, [["state", true, "ASK_ERASE"], ["state", true, "DASHBOARD"], ["closing", true, false]]);
+  assert.equal(dialog.closing, true, "and the dialog still closes");
+});
+
+test("a requested backup gates both paths and cannot be retried by write after a failed erase guard", async () => {
+  for (const erase of [true, false]) {
+    let attempts = 0;
+    const { calls, loader } = fixture({ size: 16 * MB, beforeChange: async () => {
+      attempts++;
+      throw Error("backup failed");
+    } });
+    if (erase) await loader.eraseFlash();
+    await assert.rejects(loader.writeFlash({}), /backup failed/);
+    assert.equal(attempts, 1);
+    assert.equal(calls.erasing + calls.writes.length + calls.installed.length, 0);
+  }
+});
+
+test("a complete backup runs once, before erase and write", async () => {
+  let attempts = 0;
+  const { calls, loader } = fixture({ size: 16 * MB, beforeChange: async (used, size) => {
+    assert.equal(used, loader);
+    assert.equal(size, 16 * MB);
+    assert.equal(calls.erasing + calls.writes.length, 0);
+    attempts++;
+  } });
+  await loader.eraseFlash();
+  await loader.writeFlash({});
+  assert.equal(attempts, 1);
+  assert.equal(calls.erasing, 1);
+  assert.equal(calls.installed.length, 1);
 });

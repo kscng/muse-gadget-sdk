@@ -13,8 +13,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "sdkconfig.h"
 #include "muse_touch.h"
+#if CONFIG_MUSE_SCREEN_ROTATION
+#include "muse_board.h"
+#include "muse_motion.h"
+#include "muse_rotation.h"
+#endif
 #include "muse_input.h"
+#include "muse_link.h"
 #include "muse_passcode.h"
 #include "muse_passcode_ui.h"
 #include "muse_touch_script.h"
@@ -24,7 +31,6 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "sdkconfig.h"
 #include "esp_timer.h"
 #include "muse_touch_log.h"
 
@@ -136,12 +142,23 @@ static void read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
     int64_t now = esp_timer_get_time();
     s_lvgl_read_t = now;
+    uint32_t seq = muse_link_prompt_seq();   /* before the read: a touch-down after a read with no finger began after it */
     s_board_read(indev, data);
+#if CONFIG_MUSE_SCREEN_ROTATION
+    /* esp_lvgl_adapter reports its last physical point even on release.
+     * Map both ends of the gesture after the BSP's panel-specific mirror. */
+    muse_xy_t p = muse_touch_position(data->point.x, data->point.y, muse_board->width,
+                                      muse_board->height, muse_display_turn());
+    data->point.x = p.x;
+    data->point.y = p.y;
+#endif
     int x = 0, y = 0;
     portENTER_CRITICAL(&s_press_mux);
     int scripted = muse_touch_script_at(&s_press, now, &x, &y);
     portEXIT_CRITICAL(&s_press_mux);
     s_real = scripted < 0;   /* this read's touch: the panel's, or a bench press */
+    /* The panel's own reading, whatever a script shows: a scripted lift is no lift of a finger on the glass. */
+    muse_input_touch_sample(data->state == LV_INDEV_STATE_PRESSED, seq);
     if (scripted >= 0) {
         user_touch(scripted != 0);
         data->state = scripted ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
@@ -204,8 +221,10 @@ void muse_touch_poll(void)
         return;
     }
     lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
+    uint32_t seq = muse_link_prompt_seq();
     s_board_read(s_indev, &d);
     user_touch(d.state == LV_INDEV_STATE_PRESSED);
+    muse_input_touch_sample(d.state == LV_INDEV_STATE_PRESSED, seq);
     if (passcode_owns()) {
         hold_back();
         return;   /* the lock or a keypad is taking the screen back from the video view */

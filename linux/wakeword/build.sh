@@ -100,6 +100,26 @@ for entry in "${ARCHIVES[@]}"; do
     unzip -q -o "$archive" -d "$dir"
 done
 
+# musl (Alpine, postmarketOS): ExecuTorch's header forward-declares glibc's
+# __assert_fail (unsigned int line, noexcept), which conflicts with musl's
+# own declaration in <assert.h> (int line). On musl, drop the forward
+# declaration and use the libc header's instead.
+is_musl() {
+    case $("$CC" -dumpmachine 2>/dev/null) in *musl*) return 0 ;; esac
+    [[ -e /lib/ld-musl-$(uname -m).so.1 ]]
+}
+MACROS="$SRC/executorch/include/torch/headeronly/macros/Macros.h"
+if is_musl && [[ -f $MACROS ]]; then
+    # The "#if defined(NDEBUG)" three lines above the declaration for SYCL and
+    # CUDA kernel asserts (the other one, a few hundred lines up, is for MSVC's
+    # _wassert). $SRC is unpacked afresh on every run, so this patches it once.
+    decl=$(grep -n '^extern SYCL_EXTERNAL void __assert_fail' "$MACROS" | head -n1 | cut -d: -f1 || true)
+    if [[ -z $decl ]] || [[ $(sed -n "$((decl - 3))p" "$MACROS") != '#if defined(NDEBUG)' ]]; then
+        die "unexpected __assert_fail declaration in $MACROS"
+    fi
+    sed -i "$((decl - 3))s|.*|#include <assert.h> // musl declares __assert_fail itself\\n#if 0|" "$MACROS"
+fi
+
 ET="$SRC/executorch"
 NN="$SRC/esp-nn"
 MF="$SRC/esp-micro-speech-features"

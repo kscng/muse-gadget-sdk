@@ -15,6 +15,7 @@
  */
 
 #include "muse_pmu.h"
+#include "muse_press_order.h"
 
 #include "esp_check.h"
 #include "esp_log.h"
@@ -66,6 +67,10 @@ static const char *TAG = "muse_pmu";
  * there. */
 #define CFG_PWRON_16S (1u << 2)
 #define CFG_COMMANDS 0x03u
+#define CFG_POWER_OFF (1u << 0)   /* the power-off command, written without restart's bit */
+#define GAUGE_ON (1u << 3)        /* REG_GAUGE_CTRL: the fuel gauge runs (REG_BAT_PERCENT) */
+#define STATUS1_VBUS (1u << 5)
+#define STATUS1_BATTERY (1u << 3)
 
 static i2c_master_dev_handle_t s_dev;
 static bool s_16s_cleared;   /* REG10[2] was on, and the hold in progress cleared it */
@@ -209,18 +214,24 @@ esp_err_t muse_pmu_set_key_shutdown(bool on)
     return err != ESP_OK ? err : err16;
 }
 
-unsigned muse_pmu_poll_key(void)
-{
-    uint8_t sts;
-    if (!s_dev || rd(REG_INTSTS2, &sts) != ESP_OK) {
-        return 0;
-    }
-    sts &= PKEY_ALL;
-    if (!sts) {
-        return 0;
-    }
-    wr(REG_INTSTS2, sts);   /* write-1-to-clear */
+/* The pairing prompt's showing read before the last key read that left nothing latched (it found none, or cleared
+ * what it took): a press latched by a later read was pressed after it. */
+static uint32_t s_key_read_seq;
 
+bool muse_pmu_key_due(unsigned *tick, unsigned every)
+{
+    bool due = (*tick)++ % every == 0;
+    return due || s_key_read_seq != muse_link_prompt_seq();   /* a showing no read has covered yet: now */
+}
+
+/* PWR down after the edges reported so far; a press held back from the read that reported the release before it, and
+ * the showing it was seen up under. */
+static bool s_key_down, s_press_due;
+static uint32_t s_press_due_up;
+
+/* The latched bits as they are, the edges and gestures a read saw. */
+static unsigned key_events(uint8_t sts)
+{
     unsigned ev = 0;
     if (sts & PKEY_NEG_EDGE) {
         ev |= MUSE_PMU_KEY_PRESS;
@@ -237,7 +248,90 @@ unsigned muse_pmu_poll_key(void)
     return ev;
 }
 
-esp_err_t muse_pmu_read_power(muse_power_t *out)
+/* One read and clear of the latch, for both muse_pmu_poll_key() and muse_pmu_poll_key_witnessed(): ESP_OK, *seen
+ * what it reports. A failed read sees nothing. A failed clear leaves *seen what the read saw, as it was latched, and
+ * reports nothing as pressed after this read: its edges are still latched (or not, a clear that fails may have taken
+ * effect), so neither the showing it covers nor the key's state moves on. */
+static esp_err_t poll_key(unsigned *seen)
+{
+    uint8_t sts;
+    uint32_t seq = muse_link_prompt_seq();
+    *seen = 0;
+    if (!s_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = rd(REG_INTSTS2, &sts);
+    if (err != ESP_OK) {
+        return err;
+    }
+    uint32_t up_seq = s_key_read_seq;
+    sts &= PKEY_ALL;
+    if (sts && (err = wr(REG_INTSTS2, sts)) != ESP_OK) {   /* write-1-to-clear */
+        *seen = key_events(sts);
+        return err;   /* still latched: reported once a clear works, never as pressed after this read */
+    }
+    s_key_read_seq = seq;
+    unsigned ev = 0;
+    if (s_press_due) {
+        s_press_due = false;
+        ev |= MUSE_PMU_KEY_PRESS;
+        muse_input_press_seen_up(s_press_due_up);
+    }
+    if (!sts) {
+        *seen = ev;
+        return ESP_OK;
+    }
+
+    bool press = sts & PKEY_NEG_EDGE, release = sts & PKEY_POS_EDGE;
+    if (press && release && s_key_down && !(ev & MUSE_PMU_KEY_PRESS) && !(sts & PKEY_SHORT)) {
+        /* Down at the last read, both edges since and no short press: its release, then a new press still down (that
+         * one let go too would have been a short press). The release now, the press at the next read, so no poll
+         * reads them as a press and its release. With a short press latched (the new press let go too, or the one
+         * held was itself short: the latch can't tell) both are reported together, and the key counts as up. */
+        s_press_due = true;
+        s_press_due_up = up_seq;   /* up at the read before, not at this report */
+        press = false;
+    } else if (press || release) {
+        s_key_down = press && !release;
+    }
+    if (press) {
+        ev |= MUSE_PMU_KEY_PRESS;
+        muse_input_press_seen_up(up_seq);   /* up at the read before, not at this report */
+    }
+    *seen = ev | (key_events(sts) & ~MUSE_PMU_KEY_PRESS);   /* the release and the gestures as latched */
+    return ESP_OK;
+}
+
+unsigned muse_pmu_poll_key(void)
+{
+    unsigned ev;
+    return poll_key(&ev) == ESP_OK ? ev : 0;
+}
+
+esp_err_t muse_pmu_poll_key_witnessed(unsigned *seen)
+{
+    if (!seen) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_dev) {
+        *seen = 0;
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = poll_key(seen);
+    if (err != ESP_OK) {
+        /* A failed clear (what the read saw in *seen) is not a no-edge read; it may or may not have cleared them. */
+        ESP_LOGE(TAG, "power-key %s: %s", *seen ? "clear" : "status", esp_err_to_name(err));
+    }
+    return err;
+}
+
+bool muse_pmu_key_press_due(void)
+{
+    return s_press_due;
+}
+
+/* The reading, and in *has_battery whether the AXP2101 sees a battery (REG00[3]). */
+static esp_err_t read_power(muse_power_t *out, bool *has_battery)
 {
     uint8_t s1, s2, pct, hi, lo;
     if (!s_dev) {
@@ -246,6 +340,7 @@ esp_err_t muse_pmu_read_power(muse_power_t *out)
     ESP_RETURN_ON_ERROR(rd(REG_STATUS1, &s1), TAG, "status1");
     ESP_RETURN_ON_ERROR(rd(REG_STATUS2, &s2), TAG, "status2");
     bool battery = s1 & (1u << 3);
+    *has_battery = battery;
     out->usb = s1 & (1u << 5);
     out->charging = battery && ((s2 >> 5) & 0x3) == 0x1;
     /* The charger's own charge-done state (datasheet 6.13.2.2, REG01
@@ -254,12 +349,35 @@ esp_err_t muse_pmu_read_power(muse_power_t *out)
     out->charge_done = out->usb && battery && (s2 & 0x7) == CHG_STATE_DONE;
     out->battery_pct = -1;
     out->battery_mv = 0;
+    out->battery_pct_unknown = false;   /* muse_pmu_read_power_gauged() sets it after */
     if (battery && rd(REG_BAT_PERCENT, &pct) == ESP_OK && pct <= 100) {
         out->battery_pct = pct;
     }
     if (battery && rd(REG_VBAT_H, &hi) == ESP_OK && rd(REG_VBAT_L, &lo) == ESP_OK) {
         out->battery_mv = (hi & 0x1F) << 8 | lo;
     }
+    return ESP_OK;
+}
+
+esp_err_t muse_pmu_read_power(muse_power_t *out)
+{
+    bool battery;
+    return read_power(out, &battery);
+}
+
+esp_err_t muse_pmu_read_power_gauged(muse_power_t *out)
+{
+    uint8_t gauge = 0;
+    bool battery = false;
+    if (!s_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t gauge_err = rd(REG_GAUGE_CTRL, &gauge);
+    ESP_RETURN_ON_ERROR(read_power(out, &battery), TAG, "power");
+    if (gauge_err != ESP_OK || !(gauge & GAUGE_ON)) {
+        out->battery_pct = -1;   /* the gauge off, or not known to be on: its register is no reading */
+    }
+    out->battery_pct_unknown = battery && out->battery_pct < 0;   /* a battery there, no percentage for it */
     return ESP_OK;
 }
 
@@ -304,4 +422,38 @@ esp_err_t muse_pmu_power_off(void)
     ESP_RETURN_ON_ERROR(rd(REG_COMMON_CFG, &v), TAG, "read common cfg");
     ESP_LOGI(TAG, "powering off");
     return wr(REG_COMMON_CFG, v | 0x01);
+}
+
+esp_err_t muse_pmu_power_off_if_battery_below(int pct)
+{
+    uint8_t cfg, on, gauge, s1;
+    if (!s_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (pct <= 0 || pct > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* A failed transfer is ESP_FAIL, whatever the driver returned (ESP_ERR_INVALID_STATE too, for a bus it
+     * couldn't clear): ESP_ERR_INVALID_STATE here is only this check's own refusal. */
+    ESP_RETURN_ON_FALSE(rd(REG_COMMON_CFG, &cfg) == ESP_OK, ESP_FAIL, TAG, "read common cfg");
+    ESP_RETURN_ON_FALSE(rd(REG_GAUGE_CTRL, &on) == ESP_OK, ESP_FAIL, TAG, "gauge control");
+    if (!(on & GAUGE_ON)) {
+        ESP_LOGI(TAG, "not powering off: the fuel gauge is off");
+        return ESP_ERR_INVALID_STATE;
+    }
+    ESP_RETURN_ON_FALSE(rd(REG_BAT_PERCENT, &gauge) == ESP_OK, ESP_FAIL, TAG, "battery percent");
+    /* VBUS last, with nothing between it and the write: the cut goes by that
+     * sample. It and the write are two I2C transfers, and another client of
+     * the bus may run between them, so VBUS that rises after the sample (or
+     * while the PMU acts on the write) isn't seen here. */
+    ESP_RETURN_ON_FALSE(rd(REG_STATUS1, &s1) == ESP_OK, ESP_FAIL, TAG, "status1");
+    if ((s1 & STATUS1_VBUS) || !(s1 & STATUS1_BATTERY) || gauge >= pct) {
+        ESP_LOGI(TAG, "not powering off: %s (battery at %u%%)",
+                 s1 & STATUS1_VBUS ? "USB" : !(s1 & STATUS1_BATTERY) ? "no battery" : "battery not low",
+                 (unsigned)gauge);
+        return ESP_ERR_INVALID_STATE;
+    }
+    ESP_RETURN_ON_FALSE(wr(REG_COMMON_CFG, (cfg & ~CFG_COMMANDS) | CFG_POWER_OFF) == ESP_OK, ESP_FAIL, TAG,
+                        "power-off command");
+    return ESP_OK;
 }

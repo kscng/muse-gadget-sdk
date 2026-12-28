@@ -23,7 +23,10 @@ import unicodedata
 
 
 def _width(char):
-    if unicodedata.combining(char):
+    # Variation selectors modify the previous glyph, including Japanese IVS.
+    # They have combining class zero but occupy no terminal cell.
+    if (unicodedata.combining(char) or "\ufe00" <= char <= "\ufe0f"
+            or "\U000e0100" <= char <= "\U000e01ef"):
         return 0
     return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
 
@@ -63,9 +66,26 @@ def _wrap_positions(text, width):
         yield len(text), ""
 
 
+def _expand_tabs(text):
+    """Use four-cell tab stops relative to the start of each logical line."""
+    if "\t" not in text:
+        return text
+    parts = []
+    column = 0
+    for char in text:
+        if char == "\t":
+            spaces = 4 - column % 4
+            parts.append(" " * spaces)
+            column += spaces
+        else:
+            parts.append(char)
+            column = 0 if char in "\r\n" else column + _width(char)
+    return "".join(parts)
+
+
 def _wrap(text, width):
     """Wrap whole words by terminal cells, preserving explicit newlines."""
-    for _, line in _wrap_positions(text.expandtabs(4), width):
+    for _, line in _wrap_positions(_expand_tabs(text), width):
         yield line
 
 
@@ -77,7 +97,7 @@ class PlainDisplay:
         self.at_start = True
         self.interrupted = False
 
-    def write(self, text):
+    def write(self, text, *, persist=True):
         self._write(text)
         # A later reply chunk must not continue unlabeled after this line.
         self.interrupted = True
@@ -156,13 +176,14 @@ class TerminalDisplay:
             self.close()
             raise
 
-    def write(self, text):
+    def write(self, text, *, persist=True):
         text = text.strip()
         if text:
             self.entries.append((None, text))
-            # Preserve exceptional exit notices after the full-screen view closes.
-            self.notice.append(text)
-            self.notice = self.notice[-8:]
+            if persist:
+                # Preserve exceptional exit notices when the terminal closes.
+                self.notice.append(text)
+                self.notice = self.notice[-8:]
         self.dirty = True
         self.draw()
 

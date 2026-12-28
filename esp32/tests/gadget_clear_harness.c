@@ -90,6 +90,7 @@ static void operation_gate_give(void) {}
 static bool s_token_forget_ok = true;
 typedef enum { LED_STATE_ERROR = 1 } led_state_t;
 static void setup_stage_set(const char *stage) { (void)stage; }
+static void config_release_setup_hold(void) {}   /* config_store.c's: no hold here */
 static bool owner_data_forget_making_room(const char *source, bool forget_wifi, bool locks_held) {
     (void)source;
     (void)forget_wifi;
@@ -110,6 +111,7 @@ static void muse_settings_forget_owner(void) {}
 static void muse_account_forget(void) {}
 static void muse_clock_forget_owner(void) {}
 static void mg_glue_owner_forget(void) {}
+static bool link_events_forget_owner(void) { return true; }   /* its own test: test_link_events.py */
 static void ui_set_status(const char *status) { (void)status; }
 static void led_status_set_state(led_state_t state) { (void)state; }
 static void ble_server_send_status(const char *status) { (void)status; }

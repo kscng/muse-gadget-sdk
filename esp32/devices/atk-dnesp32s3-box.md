@@ -32,8 +32,8 @@ and K1 and K2 were found on a unit.
 
 ## Build and flash
 
-After activating ESP-IDF v6.0.3, set your SDK token in the build directory's
-`sdkconfig` (see [`../AGENTS.md`](../AGENTS.md)), then:
+After activating ESP-IDF v6.0.3, put your SDK token in its own file (see
+[`../AGENTS.md`](../AGENTS.md), Build), then:
 
 ```sh
 tools/muse/board.sh build atk-box
@@ -61,8 +61,8 @@ The keys run along the top edge: K2, K1, K0 from the left.
   or off.
 - Power off is deep sleep with the backlight and amplifier off; K0 or RESET
   wakes it. USB power can't be cut.
-- Captions show Chinese, Japanese and Korean (`CONFIG_MUSE_CJK_FONT`, on in
-  this profile).
+- Chinese, Japanese and Korean captions are opt-in: add `CONFIG_MUSE_CJK_FONT=y`
+  ([CJK captions](README.md#cjk-captions)).
 - Not integrated: the buzzer, the TF card slot and the USB-A host port. There
   is no battery reading.
 

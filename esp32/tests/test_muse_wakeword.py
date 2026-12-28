@@ -22,6 +22,7 @@ import json
 import math
 import os
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -384,10 +385,21 @@ class WakeWordFirmwareContract(unittest.TestCase):
             self.assertNotIn(name, noise)
             self.assertNotIn(name, app)
         # Every call from the Link side sets it off (wakeword.disable, an owner change).
+        # main/wake_word.c is the screenless boards' glue (as muse_wakeword_glue.c is
+        # the full UI's): it defines the setter, and its one call that can turn
+        # listening on is the USB console's wake.on, as on the full UI.
         main_calls = [line.strip() for path in (ROOT / 'main').glob('*.c*')
+                      if path.name != 'wake_word.c'
                       for line in path.read_text().splitlines()
                       if 'muse_wakeword_set_enabled(' in line]
         self.assertEqual(set(main_calls), {'muse_wakeword_set_enabled(false);'})
+        glue = (ROOT / 'main/wake_word.c').read_text()
+        calls = [line.strip() for line in glue.splitlines() if 'set_enabled(' in line]
+        self.assertEqual(calls, ['static bool set_enabled(bool on) {',
+                                 'void muse_wakeword_set_enabled(bool on) {',
+                                 '(void)set_enabled(on);',
+                                 'return set_enabled(false);',   # wake_word_disable(): wakeword.disable
+                                 'if (line[4] == \'.\' && !set_enabled(!strcmp(line, "wake.on"))) {'])
 
     def test_serial_keys_and_off_by_default(self):
         input_c = (ROOT / 'components/muse/muse_input.c').read_text()
@@ -1214,6 +1226,66 @@ class WakeWordHandoff(unittest.TestCase):
         out = self.run_mode()
         self.assertIn('lag 24 backlog 26 seed 50', out)   # a full tap behind: nothing lost
         self.assertIn('lag 0 backlog 2 seed 50', out)
+
+
+class WakeWordCallGlue(unittest.TestCase):
+    """The wake task's side of a wake (components/muse/muse_wakeword_glue.c, compiled whole with the real core) in a
+    build where a wake starts a live call (CONFIG_MUSE_WAKEWORD_STARTS_CALL) and one where it starts a note: what it
+    asks the input task for. The voice task's side of the call is test_muse_ptt_ui's (350-356)."""
+
+    STUBS = ('esp_err.h', 'esp_heap_caps.h', 'esp_log.h', 'esp_timer.h', 'freertos/FreeRTOS.h', 'freertos/queue.h',
+             'freertos/idf_additions.h', 'freertos/stream_buffer.h', 'freertos/task.h', 'muse_audio.h', 'muse_mem.h',
+             'muse_settings.h', 'muse_state.h', 'muse_voice.h')
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.binaries = {}
+        muse = ROOT / 'components/muse'
+        cc = shlex.split(os.environ.get('CC', 'cc'))
+        for call in (1, 0):
+            stage = Path(cls.tmp.name) / f'call{call}'
+            stage.mkdir()
+            # The glue and the headers it shares with the input task, byte for byte; the rest are the fakes.
+            for name in ('muse_wakeword_glue.c', 'muse_wakeword_glue.h', 'muse_input.h', 'muse_press_order.h'):
+                shutil.copyfile(muse / name, stage / name)
+            shutil.copyfile(ROOT / 'tests/muse_wakeword_glue_fakes.h', stage / 'muse_wakeword_glue_fakes.h')
+            for name in cls.STUBS:
+                (stage / name).parent.mkdir(parents=True, exist_ok=True)
+                (stage / name).write_text('#include "muse_wakeword_glue_fakes.h"\n')
+            (stage / 'sdkconfig.h').write_text(
+                '#pragma once\n#define CONFIG_MUSE_WAKEWORD_ENABLE 1\n#define CONFIG_MUSE_REALTIME_VOICE 1\n'
+                f'#define CONFIG_MUSE_WAKEWORD_STARTS_CALL {call}\n#define CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS 3000\n'
+                '#define CONFIG_MUSE_WAKEWORD_END_SILENCE_MS 800\n#define CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS 15000\n')
+            binary = stage / 'glue'
+            result = subprocess.run(
+                [*cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', *SANITIZE,
+                 '-include', str(ROOT / 'tests/host_compat.h'), '-I', str(stage), '-I', str(WW / 'include'),
+                 str(ROOT / 'tests/muse_wakeword_glue_harness.c'), str(WW / 'muse_wakeword_core.c'),
+                 '-o', str(binary)], capture_output=True, text=True)
+            if result.returncode:
+                raise AssertionError(result.stdout + result.stderr)
+            cls.binaries[call] = binary
+
+    def run_glue(self, scenario, call=1):
+        ran = subprocess.run([str(self.binaries[call]), str(scenario)], capture_output=True, text=True, env=ENV)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+
+    def test_a_wakes_call_carries_the_generation_it_was_heard_in(self):
+        # So the voice task can drop it, or hang it up, once listening is turned off since.
+        self.run_glue(1)
+
+    def test_a_wake_heard_as_listening_goes_off_asks_for_nothing(self):
+        # Turned off by another task after the wake task applied its requests, before the chunk's tick.
+        self.run_glue(2)
+
+    def test_a_locked_gadgets_wake_starts_neither_a_call_nor_a_note(self):
+        # The keypad opens ("Unlock to call"); nothing falls back to a voice note behind it.
+        self.run_glue(3)
+
+    def test_without_the_option_a_wake_still_starts_a_note(self):
+        self.run_glue(4, call=0)
 
 
 if __name__ == '__main__':

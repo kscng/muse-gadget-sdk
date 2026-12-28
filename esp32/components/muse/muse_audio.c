@@ -241,6 +241,9 @@ static void speech_chain_init(void)
         memset(s_chain, 0, sizeof(*s_chain));
     }
     bool on;
+    if (muse_board->speaker_dsp_hpf_hz > 0.0f) {
+        muse_spk_dsp_set_default_hpf(muse_board->speaker_dsp_hpf_hz);
+    }
     muse_spk_dsp_config(NULL, &on, NULL);
     ESP_LOGI(TAG, "speaker speech chain %s%s", on ? "on" : "off (>spk.dsp)",
              s_chain ? "" : " (no memory: the device's sounds unchained)");
@@ -665,6 +668,13 @@ void muse_audio_write_end(void)
     }
 }
 
+void muse_audio_write_drop(void)
+{
+    if (s_chain) {
+        muse_spk_chain_reset(s_chain);
+    }
+}
+
 esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
 {
     bool mirror_only = muse_mirror_audio_playback(mono, frames);
@@ -723,21 +733,27 @@ void muse_audio_chirp(int rising)
     wg1200_buzzer_beep(60);
     return;
 #endif
-    enum { MS = 90, N = MUSE_AUDIO_RATE * MS / 1000 };
-    static int16_t buf[N];
+    enum { MS = 90, N = MUSE_AUDIO_RATE * MS / 1000, PIECE = 160 };
+    /* Made and played 160 samples at a time (one phase and one envelope
+     * across the whole sweep), so the chirp holds 320 B of RAM, not 2.9 KB. */
+    static int16_t buf[PIECE];
     float f0 = rising ? 620.0f : 980.0f;
     float f1 = rising ? 1180.0f : 560.0f;
     float phase = 0;
-    for (int i = 0; i < N; i++) {
-        float x = (float)i / N;
-        float f = f0 + (f1 - f0) * x;
-        phase += 2.0f * (float)M_PI * f / MUSE_AUDIO_RATE;
-        float env = (x < 0.1f ? x / 0.1f : 1.0f) * (1.0f - x) * (1.0f - x);
-        /* A touch of the 3rd harmonic for a soft 8-bit flavour. */
-        float s = sinf(phase) + 0.3f * sinf(3.0f * phase);
-        buf[i] = (int16_t)(s * env * 7000.0f);
+    for (int at = 0; at < N; at += PIECE) {
+        int n = N - at < PIECE ? N - at : PIECE;
+        for (int k = 0; k < n; k++) {
+            int i = at + k;
+            float x = (float)i / N;
+            float f = f0 + (f1 - f0) * x;
+            phase += 2.0f * (float)M_PI * f / MUSE_AUDIO_RATE;
+            float env = (x < 0.1f ? x / 0.1f : 1.0f) * (1.0f - x) * (1.0f - x);
+            /* A touch of the 3rd harmonic for a soft 8-bit flavour. */
+            float s = sinf(phase) + 0.3f * sinf(3.0f * phase);
+            buf[k] = (int16_t)(s * env * 7000.0f);
+        }
+        muse_audio_write(buf, n);
     }
-    muse_audio_write(buf, N);
     muse_audio_write_end();
 }
 

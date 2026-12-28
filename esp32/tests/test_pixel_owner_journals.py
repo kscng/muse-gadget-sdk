@@ -97,6 +97,18 @@ int main(int argc,char **argv) {
         assert(!config_set_token_pair("candidate-access","candidate-refresh",0));step();
         assert(s_identity_required && !s_have_identity && !s_model);disk_is(asset_a);
         muse_pixel_avatar_identity(key_a);step();live_is(asset_a);
+    } else if(!strcmp(which,"local_upgrade")) {
+        /* A pairing made before local packs has no pixel_pair_id: the installer's first pixel.local.assets creates
+         * it, and the key it prints installs with no retry. Creating it changes no owner (the My Muse pack stays). */
+        assert(config_key_lookup(CONFIG_PIXEL_PAIR_ID_KEY)==CONFIG_KEY_NOT_FOUND);
+        assert(muse_pixel_avatar_console("pixel.local.assets"));
+        const char *at=strstr(last_control,"\"pairing_key\":\"");assert(at);
+        char hex[65];memcpy(hex,at+15,64);hex[64]=0;uint8_t key[32];assert(parse_hex(hex,key));
+        assert(config_key_lookup(CONFIG_PIXEL_PAIR_ID_KEY)==CONFIG_KEY_FOUND);
+        uint8_t *local=malloc(asset_size);assert(local);memcpy(local,asset_a,asset_size);rebind_local(local,key);
+        upload_local(local);assert(commit());local_disk_is(local);live_is(asset_a);
+        assert(muse_pixel_avatar_console("pixel.source=local"));step();live_is(local);
+        free(local);
     } else if(!strcmp(which,"rotation")) {
         assert(config_set_token_pair("committed-new-access","committed-new-refresh",0));
         assert(!config_reprovision_open());step();assert(s_have_owner && !s_model);disk_is(asset_a);
@@ -122,8 +134,8 @@ class PixelOwnerJournals(unittest.TestCase):
         (cls.stage / 'fakes.h').write_text(fakes)
         (cls.stage / 'config_store.h').write_text(
             '#include "' + str(ROOT / 'main/config_store.h') + '"\n')
-        for name in ('muse_state.h', 'muse_settings.h', 'muse_voice.h', 'esp_heap_caps.h',
-                     'esp_timer.h', 'mbedtls/md.h', 'mbedtls/base64.h', 'freertos/FreeRTOS.h',
+        for name in ('muse_state.h', 'muse_settings.h', 'muse_voice.h', 'muse_avatar_motion.h', 'esp_heap_caps.h',
+                     'esp_timer.h', 'secure_random.h', 'mbedtls/md.h', 'mbedtls/base64.h', 'mbedtls/platform_util.h', 'freertos/FreeRTOS.h',
                      'freertos/task.h', 'freertos/semphr.h', 'freertos/idf_additions.h'):
             p = cls.stage / name
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -134,6 +146,8 @@ class PixelOwnerJournals(unittest.TestCase):
         backend = (ROOT / 'main/pixel_avatar.c').read_text()
         backend = backend.replace('"/files/.muse-avatar-v1/pixel.dat"', '"' + str(cls.stage / 'pixel.dat') + '"')
         backend = backend.replace('"/files/.muse-avatar-v1/pixel.tmp"', '"' + str(cls.stage / 'pixel.tmp') + '"')
+        backend = backend.replace('"/files/.muse-avatar-v1/pixel-local.dat"', '"' + str(cls.stage / 'pixel-local.dat') + '"')
+        backend = backend.replace('"/files/.muse-avatar-v1/pixel-local.tmp"', '"' + str(cls.stage / 'pixel-local.tmp') + '"')
         backend = backend.replace('mkdir("/files/.muse-avatar-v1",0700);', '')
         (cls.stage / 'backend.c').write_text(backend)
         common = HARNESS[:HARNESS.index('int main(int argc,char **argv)')]
@@ -171,7 +185,7 @@ class PixelOwnerJournals(unittest.TestCase):
             raise AssertionError(built.stdout + built.stderr)
 
     def run_case(self, case):
-        for name in ('pixel.dat', 'pixel.tmp'):
+        for name in ('pixel.dat', 'pixel.tmp', 'pixel-local.dat', 'pixel-local.tmp'):
             (self.stage / name).unlink(missing_ok=True)
         ran = subprocess.run([str(self.exe), case, str(self.stage / 'a.msp')],
             capture_output=True, text=True, timeout=30,
@@ -203,6 +217,9 @@ class PixelOwnerJournals(unittest.TestCase):
 
     def test_failed_transactions_cannot_erase_authoritative_mismatch_or_digest_failure(self):
         self.run_case('authority_rollback')
+
+    def test_first_local_install_on_a_pairing_without_a_pairing_id_succeeds(self):
+        self.run_case('local_upgrade')
 
     def test_committed_rotation_keeps_disk_but_requires_documented_owner_reinstallation(self):
         self.run_case('rotation')

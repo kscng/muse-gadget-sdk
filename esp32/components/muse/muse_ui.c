@@ -107,6 +107,16 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include "muse_text.h"
 #include "muse_wifi.h"
 #include "muse_voice.h"
+#if CONFIG_MUSE_SCREEN_ROTATION
+#include "muse_rotation.h"
+#include "muse_motion.h"
+#if CONFIG_MUSE_WIFI_PORTAL
+#include "muse_wifi_portal.h"   /* setup from a phone holds the turn (orient_held) */
+#endif
+#endif
+#if CONFIG_MUSE_REALTIME_VOICE
+#include "muse_voice_call.h"
+#endif
 #include "muse_volume_swipe.h"
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
@@ -130,8 +140,15 @@ static const char *TAG = "muse_ui";
 #define METER_SEG_PX 9
 #define METER_GAP_PX 4
 #define RING_RANGE 1000
+#if CONFIG_MUSE_CJK_FONT_24
+#define CAPTION_W 384           /* 16 columns of the 24 px caption font, and the width replies wrap to */
+#define CAPTION_LINE_SPACE 4    /* 24 px glyphs on 28 px lines, 32 px line pitch */
+#define CAPTION_BOTTOM 193      /* 24 px two-line band's bottom, clear of the bottom key hint */
+#else
 #define CAPTION_W 256           /* 16 columns of unscii_16, the width reply captions wrap to */
 #define CAPTION_LINE_SPACE 2
+#define CAPTION_BOTTOM 179      /* a 466 px circle's; fine for rectangles */
+#endif
 #define LATIN_BAND_MARGIN 26    /* a small screen's accented captions clear its button icons */
 #define LONG_MUSE_TOP 44        /* long layout: Muse's top, under the state and name rows, while a reply shows */
 #define LONG_HINTS_H 135        /* long layout: the bottom strip, for the key hints, speaker and page dots */
@@ -141,6 +158,7 @@ static const char *TAG = "muse_ui";
 #define ANSWER_MS 300           /* Muse making room for a reply, and back */
 #define SPEAKER_PX 64
 #define SPEAKER_GROW_PX 8       /* how much the speaker button swells while held */
+#define SPEAKER_TOUCH_PX 12     /* past its circle, a fingertip still presses it */
 #define SPEAKER_HOLD_MS 400     /* LVGL's long press */
 #define VOLUME_HINT_HOLD_MS 450
 #define VOLUME_HINT_FADE_MS 250
@@ -230,6 +248,8 @@ bool muse_ui_face_active(void)
     /* The option picker covers it too: a held touch chooses, it doesn't talk. */
     return !muse_options_ui_open() && face_shown();
 }
+
+static bool image_held_off(void);   /* whether a shown image is held off the face right now */
 
 /* A phone's app may have the touch (muse_touch_set_shareable): the face, nothing over it. Never Settings, its
  * keyboard, the passcode or the menu. From LVGL's read. */
@@ -429,26 +449,63 @@ typedef enum {
 } pair_ok_t;
 static pair_ok_t s_pair_ok;
 
+#if CONFIG_MUSE_MIRROR
+static lv_indev_t *s_mirror_pointer;   /* the cable mirror's pointer (muse_mirror_start): every touch on it is injected */
+#endif
+
+/* The touch LVGL is processing (lv_indev_active(): an event's, on the LVGL task) is a finger on this panel: the panel's
+ * indev, its last read not a bench press (muse_touch_real()). The cable mirror's pointer is another indev, whatever
+ * the panel read last: its touches are injected, made now (muse_input_touch_now), never the panel's. */
+static bool touch_real(void)
+{
+#if CONFIG_MUSE_MIRROR
+    lv_indev_t *indev = lv_indev_active();
+    if (indev != NULL && indev == s_mirror_pointer) {
+        return false;
+    }
+#endif
+    return muse_touch_real();
+}
+
 /* A touch that may confirm a prompt, a setup's, a re-setup's or the update's: a finger on the panel in a release
- * build, never a bench press (the console's press= or a Nordic UART line's), whatever link it came over; with no
- * person in the loop (test and automation images, muse_input.h MUSE_NO_PERSON) the bench's presses too. */
+ * build, never a bench press (the console's press= or a Nordic UART line's) or the cable mirror's, whatever link it
+ * came over; with no person in the loop (test and automation images, muse_input.h MUSE_NO_PERSON) those too. */
 static bool touch_confirms(void)
 {
 #if MUSE_NO_PERSON
     return true;
 #else
-    return muse_touch_real();
+    return touch_real();
 #endif
 }
 
 static atomic_bool s_card_shown;   /* sync_card's last answer, for other tasks (muse_ui_card_shown) */
+
+static void drop_held_touch(void);
+/* This touch went down on Confirm (its PRESSED), as a real touch where one is needed; a PRESS_LOST clears it. The
+ * card it went down on (s_ok_card), and the prompts' showing at the touch's last read with no finger
+ * (muse_input_touch_press_seq): a touch seen up only before its card armed, or down on another card, never confirms
+ * it. */
+static bool s_ok_down;
+static uint32_t s_ok_seq;
+static pair_ok_t s_ok_card;
 
 /* A card that asks for a press or a code is up: the pairing confirm, the update prompt, the re-setup prompt (all on
  * s_pair) or a passcode keypad. Nothing of a Live call's subtitles or its controls draws over one, so no caption
  * can lie over a Confirm (muse_subs_card, muse_call_card). LVGL's task: every frame, and as s_pair changes. */
 static void sync_card(void)
 {
-    bool card = (s_pair && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) || muse_passcode_ui_covering();
+    bool pair = s_pair && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN), keypad = muse_passcode_ui_covering();
+    bool card = pair || keypad;
+    /* Which card shows, and what its Confirm does: any change, one card for another too, ends a touch already down
+     * with no click, so its lift presses nothing on a card it didn't start on. */
+    static int shown;
+    int now_shown = (pair ? 1 | (int)s_pair_ok << 2 : 0) | (keypad ? 2 : 0);
+    if (now_shown != shown) {
+        shown = now_shown;
+        drop_held_touch();
+        s_ok_down = false;
+    }
     atomic_store(&s_card_shown, card);
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     muse_subs_card(card);
@@ -458,11 +515,116 @@ static void sync_card(void)
 #endif
 }
 
-static atomic_bool s_ask_shown;   /* the update card asks and is on show (no video over it, the screen lit) */
-/* This touch went down on Confirm (its PRESSED), as a real touch where one is needed; a PRESS_LOST clears it. And
- * the setup prompt's showing then (muse_link_prompt_seq): a touch down before it armed never confirms it. */
-static bool s_ok_down;
-static uint32_t s_ok_seq;
+void muse_ui_cards_changed(void)
+{
+    sync_card();
+}
+
+static atomic_bool s_ask_shown;   /* the update card asks and is on show: armed, no video over it, the screen lit */
+
+/* A prompt (the setup's, or the update's card) arms only once a frame that shows it is on the panel, not when
+ * update_chrome() unhides it: the next refresh renders that frame and hands all of it to the panel (RENDER_READY); a
+ * second one, asked for at its end, first waits for those transfers to finish (FLUSH_WAIT_FINISH), and the prompt
+ * arms as that refresh ends (REFR_READY), unless the panel's adapter gave a transfer up meanwhile
+ * (muse_display_faults): then it asks for the frame again. On a panel that scans its frame buffer itself (direct RGB),
+ * it also waits for two VSYNCs since the frame was rendered (muse_display_scans), so a whole scan showed it. Covered or hidden on the way, it starts over. As it arms,
+ * the keys and the touch are read once (muse_input_prompt_armed, arm_touch_read); it takes a key's press once the keys
+ * have been, then or at their next poll, and a touch once the touch has been, then or at its next read (the keys never
+ * wait for the touch). A panel that never shows the frame never arms it. LVGL's task only. */
+typedef enum {
+    PROMPT_FRAME_NONE,
+    PROMPT_FRAME_ASKED,
+    PROMPT_FRAME_SENT,
+    PROMPT_FRAME_SENDING_NEXT,
+    PROMPT_FRAME_ON_PANEL,
+} prompt_frame_t;
+typedef enum { PROMPT_SETUP, PROMPT_UPDATE } prompt_kind_t;
+static prompt_frame_t s_prompt_frame;
+static prompt_kind_t s_prompt_kind;
+static uint32_t s_prompt_faults;   /* muse_display_faults() as the frame was asked for */
+static uint32_t s_prompt_scans;    /* muse_display_scans() once the frame was rendered */
+/* The update card is armed, for prompt s_ask_gen (muse_local_press_prompt_gen). */
+static bool s_ask_armed;
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+static uint32_t s_ask_gen;
+#endif
+
+static void prompt_frame_ask(prompt_kind_t kind)
+{
+    s_prompt_kind = kind;
+    s_prompt_frame = PROMPT_FRAME_ASKED;
+    s_prompt_faults = muse_display_faults();
+    lv_obj_invalidate(s_pair);   /* a frame with the card in it */
+}
+
+static void prompt_hidden(void)
+{
+    if (s_prompt_kind == PROMPT_SETUP) {
+        s_prompt_frame = PROMPT_FRAME_NONE;
+    }
+    muse_link_prompt_hidden();
+}
+
+/* The update card isn't on show (covered, dark, gone): disarmed, so its next showing arms it anew. */
+static void ask_hidden(void)
+{
+    if (s_prompt_kind == PROMPT_UPDATE) {
+        s_prompt_frame = PROMPT_FRAME_NONE;
+    }
+    s_ask_armed = false;
+    atomic_store(&s_ask_shown, false);
+}
+
+/* The touch as a prompt arms (muse_input_set_arm_touch_read: inside its arming, before it takes a press): one read
+ * now, under its new showing, so a finger not on the panel counts as up for it and its first tap confirms even where
+ * nothing reads the panel between touches (an interrupt-driven touch); a finger already down stays a touch from
+ * before. LVGL's task (the prompts arm from on_prompt_frame); not from inside another read, when the arming takes the
+ * panel's next read instead. False with no touch panel (no read reaches muse_input_touch_sample). */
+static bool arm_touch_read(void)
+{
+    if (!s_indev || !lv_indev_get_read_cb(s_indev)) {
+        return false;
+    }
+    if (!lv_indev_active()) {
+        lv_indev_read(s_indev);
+    }
+    return true;
+}
+
+static void on_prompt_frame(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_RENDER_READY && s_prompt_frame == PROMPT_FRAME_ASKED) {
+        s_prompt_frame = PROMPT_FRAME_SENT;
+        (void)muse_display_scans(&s_prompt_scans);
+    } else if (code == LV_EVENT_REFR_READY && s_prompt_frame == PROMPT_FRAME_SENT) {
+        s_prompt_frame = PROMPT_FRAME_SENDING_NEXT;
+        lv_obj_invalidate(s_pair);   /* the next refresh, which draws only once the panel has the last */
+    } else if (code == LV_EVENT_FLUSH_WAIT_FINISH && s_prompt_frame == PROMPT_FRAME_SENDING_NEXT) {
+        s_prompt_frame = PROMPT_FRAME_ON_PANEL;   /* the last frame's transfers are over */
+    } else if (code == LV_EVENT_REFR_READY && s_prompt_frame == PROMPT_FRAME_ON_PANEL) {
+        if (muse_display_faults() != s_prompt_faults) {
+            prompt_frame_ask(s_prompt_kind);   /* a transfer was given up: maybe not on the panel, so again */
+            return;
+        }
+        uint32_t scans;
+        if (muse_display_scans(&scans) && scans - s_prompt_scans < 2) {
+            lv_obj_invalidate(s_pair);   /* a scanned frame buffer: not yet a whole scan since; look again next refresh */
+            return;
+        }
+        s_prompt_frame = PROMPT_FRAME_NONE;
+        if (s_prompt_kind == PROMPT_SETUP) {
+            muse_link_prompt_shown();   /* on the panel: it arms (a press from now on may confirm it) */
+        } else {
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+            /* The update's showing, counted with the setup prompt's: its presses count from here. */
+            muse_local_press_shown(s_ask_gen, muse_link_showing_new());
+            s_ask_armed = true;
+            atomic_store(&s_ask_shown, true);
+#endif
+        }
+    }
+}
 
 /* Confirm takes a tap, on either card: a press on the control and its release on it too (its hit area). A press
  * that slides off before it lifts, a swipe that starts on it, confirms nothing. */
@@ -479,7 +641,11 @@ static void on_pair_ok(lv_event_t *e)
             s_ok_down = false;   /* down while the update card wasn't on show: its tap isn't the update's */
         }
 #endif
-        s_ok_seq = muse_link_prompt_seq();
+        /* A finger's: where it was last read lifted. A bench press (only where injected touches confirm) is made
+         * now, so it counts from the showing now once the touch has been read under it, never from the finger's
+         * order. */
+        s_ok_seq = touch_real() ? muse_input_touch_press_seq() : muse_input_touch_now();
+        s_ok_card = s_pair_ok;
         return;
     }
     bool down = s_ok_down;
@@ -498,8 +664,8 @@ static void on_pair_ok(lv_event_t *e)
     }
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     if (s_pair_ok == PAIR_OK_UPDATE) {
-        if (muse_local_press_prompting() && atomic_load(&s_ask_shown)) {
-            (void)muse_local_press_note("a tap on the update card's Confirm");
+        if (s_ok_card == PAIR_OK_UPDATE && muse_local_press_prompting() && atomic_load(&s_ask_shown)) {
+            (void)muse_local_press_note("a tap on the update card's Confirm", s_ok_seq);
             muse_state_poke();
         }
         return;
@@ -508,8 +674,8 @@ static void on_pair_ok(lv_event_t *e)
         return;   /* the update holds the card (drawn at the next chrome tick): no re-setup confirms under it */
     }
 #endif
-    if (s_pair_ok == PAIR_OK_SETUP && s_ok_seq == muse_link_prompt_seq()) {
-        (void)muse_link_confirm_key_press();   /* one tap on Confirm pairs, a first setup or a re-setup */
+    if (s_pair_ok == PAIR_OK_SETUP && s_ok_card == PAIR_OK_SETUP && s_ok_seq == muse_link_prompt_seq()) {
+        (void)muse_link_touch_press(false, s_ok_seq);   /* one tap on Confirm pairs, a first setup or a re-setup */
     }
 }
 
@@ -531,6 +697,18 @@ static lv_obj_t *s_upd_bar;   /* the update's bar, made at the first update (non
 static lv_obj_t *s_canvas;
 static lv_obj_t *s_mic_icon;
 static lv_obj_t *s_ptt_hint, *s_spk_hint, *s_pwr_hint;
+/* The rim hints' glyph size: the standard icon set's masks generated at 32 px
+ * (muse_icons_gen.h), in a 36 px black box as the old symbol labels had. */
+#define RIM_ICON_PX 32
+#define RIM_ICON_BOX 36
+#define RIM_CLEAR 4   /* px kept between a rim icon and what it mustn't cover */
+static muse_button_hint_t s_rim[3];   /* rim_controls: talk, speaker, power, where drawn (place_rim_hints) */
+static int s_rotation;                /* the Rotation row the screen runs (muse_ui_rotation) */
+
+int muse_ui_rotation(void)
+{
+    return s_rotation;
+}
 #if LV_USE_SNAPSHOT
 static volatile bool s_bench_demo;
 void muse_ui_bench_demo(bool enabled)
@@ -562,6 +740,8 @@ static lv_obj_t *s_speaker_icon;
 static lv_obj_t *s_aux_icon;
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
 static lv_obj_t *s_talk_hint_lbl, *s_end_hint_lbl;
+static bool s_call_hint_on;        /* a push-to-talk call has a hint to show (update_status) */
+static bool s_call_hint_fits[2];   /* talk's and End call's placed where they fit (place_call_hint) */
 #define CALL_HINT_OUT 26   /* px outwards from the rim icon's x: the 320 px avatar's sparkles reach ~125 */
 #endif
 static lv_obj_t *s_image;   /* display.draw_url, over the face */
@@ -663,6 +843,8 @@ static int s_answer = -1;       /* the layout showing, or -1 */
 static int s_page_for = -1;     /* the layout the reply's page is sized for */
 static int s_read_size = -1;    /* the Text size the read layout is built for */
 static int s_read_top, s_ring_in;   /* where a read page may start, and the ring's inner edge */
+static int s_read_art;          /* the bottom of Muse's small picture over a read page */
+static int s_spk_x, s_spk_y;    /* the speaker's own place, from the screen's centre (build_answer) */
 static int s_big_y;             /* Muse's centre at full size */
 static int s_muse_y;            /* and now */
 static bool s_muse_up;          /* long layout: up out of the reply's way */
@@ -687,10 +869,20 @@ static const char *const MODE_NAMES[MUSE_MODE_COUNT] = {
  * each with its own open decoder, so each one takes its own strip: with one
  * shared strip, a tile blended rows the other had just scaled into it.
  */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_18 && CONFIG_MUSE_AVATAR_SYNC && CONFIG_MUSE_AVATAR_WHITE_MATTE \
+    && !MUSE_HOME_UI && !CONFIG_MUSE_UI_THEME
+/* A personal pose can extend past the progress arc. Put the ring behind
+ * that image only. Ten RGB565+A8 rows fit the old 16-row RGB565 budget. */
+#define MUSE_RING_BACKDROP 1
+#define STRIP_FORMAT LV_COLOR_FORMAT_RGB565A8
+#define STRIP_ROWS 10
+#else
+#define MUSE_RING_BACKDROP 0
+#define STRIP_FORMAT LV_COLOR_FORMAT_RGB565
 #define STRIP_ROWS 16
+#endif
 #define STRIPS LV_DRAW_SW_DRAW_UNIT_CNT
 
-#define MUSE_PIXEL_MAX_PX 512   /* muse_pixel_set_size's cap */
 #define DIRTY_RECTS_MAX 8       /* with the meter and labels, well inside LVGL's 32 areas */
 #define DIRTY_MERGE_PX 2048     /* pixels that cost about one walk of the widget tree */
 
@@ -707,7 +899,13 @@ static bool s_strip_busy[STRIPS];
 static const muse_pixel_avatar_t *s_strip_pixels[STRIPS] PIXEL_UI_PSRAM;
 static muse_pixel_pose_t s_strip_pixel_pose[STRIPS] PIXEL_UI_PSRAM,s_pixel_pose PIXEL_UI_PSRAM;
 static muse_pixel_geometry_t s_pixel_geometry PIXEL_UI_PSRAM;
+static muse_pixel_playback_t s_pixel_playback PIXEL_UI_PSRAM;
 static uint32_t s_pixel_revision PIXEL_UI_PSRAM;
+static uint32_t s_pixel_happy_seq PIXEL_UI_PSRAM,s_pixel_reaction_start_ms PIXEL_UI_PSRAM;
+/* When the pose's own mode last changed (a reply waiting shows idle under speaking): its clock, not the turn's. */
+static uint32_t s_pixel_mode_since_ms PIXEL_UI_PSRAM;
+static uint8_t s_pixel_mode_plus1 PIXEL_UI_PSRAM;
+static float s_pixel_last_happy PIXEL_UI_PSRAM;
 static bool s_pixel_visible PIXEL_UI_PSRAM;
 #endif
 #if CONFIG_MUSE_AVATAR_SYNC
@@ -718,6 +916,10 @@ static uint16_t s_strip_background[STRIPS] PIXEL_UI_PSRAM;
 #if CONFIG_MUSE_AVATAR_SYNC
 static const muse_avatar_image_t *s_strip_images[STRIPS];
 static muse_avatar_transform_t s_strip_transform[STRIPS];
+#if MUSE_RING_BACKDROP
+static bool ring_behind_avatar(const muse_avatar_image_t *image);
+static bool s_strip_behind[STRIPS];   /* once per open: the check walks the frame's edges */
+#endif
 static muse_avatar_transform_t s_avatar_transform={1000,1000,0,MUSE_AVATAR_BILINEAR};
 static float s_avatar_reaction_start=-10.0f,s_avatar_last_happy;
 static uint32_t s_avatar_happy_seq;
@@ -738,6 +940,20 @@ static lv_result_t muse_dec_info(lv_image_decoder_t *dec, lv_image_decoder_dsc_t
     return LV_RESULT_OK;
 }
 
+#if CONFIG_MUSE_AVATAR_SYNC
+static const muse_avatar_image_t *display_personal_avatar(void)
+{
+#if CONFIG_MUSE_PIXEL_AVATAR
+    if (muse_pixel_avatar_local_source()) return NULL;
+#endif
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
+    const muse_avatar_image_t *motion = muse_avatar_motion_acquire();
+    if (motion) return motion;
+#endif
+    return muse_avatar_acquire();
+}
+#endif
+
 /* LVGL holds its decoder lock around open and close. */
 static lv_result_t muse_dec_open(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc)
 {
@@ -750,12 +966,11 @@ static lv_result_t muse_dec_open(lv_image_decoder_t *dec, lv_image_decoder_dsc_t
             s_strip_pixels[i] = muse_pixel_avatar_acquire();
             s_strip_pixel_pose[i] = s_pixel_pose;
 #endif
-#if CONFIG_MUSE_AVATAR_ANIMATIONS
-            s_strip_images[i] = muse_avatar_motion_acquire();
-            if (!s_strip_images[i])
-#endif
-                s_strip_images[i] = muse_avatar_acquire();
+            s_strip_images[i] = display_personal_avatar();
             s_strip_transform[i] = s_avatar_transform;
+#if MUSE_RING_BACKDROP
+            s_strip_behind[i] = s_strip_images[i] && ring_behind_avatar(s_strip_images[i]);
+#endif
             s_strip_background[i] = 0;
 #if CONFIG_MUSE_UI_THEME
             /* Keep the image's own backdrop steady while its character bops,
@@ -782,6 +997,115 @@ static lv_result_t muse_dec_open(lv_image_decoder_t *dec, lv_image_decoder_dsc_t
     return LV_RESULT_INVALID;
 }
 
+#if MUSE_RING_BACKDROP
+/* A still has an explicit foreground mask. Video is opaque RGB565, with
+ * small encoding errors on a black surround. Only clear the background
+ * contiguous with a row's outside edges, never an enclosed dark detail. */
+static bool ring_background(const uint16_t *pixels, const uint8_t *alpha, int x)
+{
+    return alpha ? !alpha[x] : (pixels[x] & 0xf79eu) == 0;
+}
+
+/* Background pixels from `at` on, `step` apart, at most `count`. */
+static int ring_run(const uint16_t *pixels, int at, int step, int count)
+{
+    int n = 0;
+    while (n < count && ring_background(pixels, NULL, at + n * step)) ++n;
+    return n;
+}
+
+/* avatar_clips.py pads a clip that isn't square with black bars on two
+ * opposite edges `a` and `b`, so the frame's corners are those bars. Walk
+ * from each corner along the side to the picture: its corner there is dark
+ * when the black reaches the far edge, or runs over a 16 px macroblock (as
+ * far as the codec's noise in a bar reaches) past the shortest walk.
+ * Returns the dark corners, or -1 when either edge isn't black end to end. */
+static int ring_letterbox(const uint16_t *pixels, int a, int b, int along, int length, int across, int depth)
+{
+    if (ring_run(pixels, a, along, length) < length || ring_run(pixels, b, along, length) < length) return -1;
+    int end = along * (length - 1), dark = 0;
+    int run[4] = {ring_run(pixels, a, across, depth), ring_run(pixels, a + end, across, depth),
+                  ring_run(pixels, b, -across, depth), ring_run(pixels, b + end, -across, depth)};
+    int shortest = LV_MIN(LV_MIN(run[0], run[1]), LV_MIN(run[2], run[3]));
+    for (int i = 0; i < 4; ++i) dark += run[i] == depth || run[i] > shortest + 16;
+    return dark;
+}
+
+/* Keep the original stacking for opaque images with a coloured backdrop.
+ * A waving hand may occupy one of the four corners. */
+static bool ring_behind_avatar(const muse_avatar_image_t *image)
+{
+    if (muse_avatar_image_alpha(image)) return true;
+    const muse_avatar_pixels_t *src = &image->data;
+    if (!src->pixels || !src->width || !src->height) return false;
+    int last = src->width - 1, bottom = src->width * (src->height - 1);
+    int dark = ring_letterbox(src->pixels, 0, bottom, 1, src->width, src->width, src->height);
+    if (dark < 0) dark = ring_letterbox(src->pixels, 0, last, src->width, src->height, 1, src->width);
+    /* A bust on a dark backdrop clear of the sides has black side columns
+     * too, so a letterboxed picture needs three coloured corners. */
+    if (dark >= 0) return dark >= 2;
+    return ring_background(src->pixels, NULL, 0) + ring_background(src->pixels, NULL, last) +
+           ring_background(src->pixels, NULL, bottom) + ring_background(src->pixels, NULL, bottom + last) >= 3;
+}
+
+/* The source samples the renderer reads for canvas pixel `at` of a span `size` pixels long scaled from `source`
+ * (muse_avatar_blit_alpha_transform): the nearest one, or the two it blends, as *from..*to. */
+static void ring_samples(muse_avatar_filter_t filter, int at, int size, int source, int *from, int *to)
+{
+    if (filter == MUSE_AVATAR_NEAREST) {
+        *from = *to = at * source / size;
+        return;
+    }
+    int step = (source << 16) / size;
+    int f = LV_CLAMP(0, at * step + step / 2 - 32768, (source - 1) << 16);
+    int s = f >> 16, next = s + 1 < source ? s + 1 : s;
+    unsigned weight = ((unsigned)f >> 11) & 31u;
+    if (filter == MUSE_AVATAR_FAST_SMOOTH && weight >= 24) s = next;
+    else if (filter == MUSE_AVATAR_FAST_SMOOTH ? weight < 8 : weight == 0) next = s;
+    *from = s;
+    *to = next;
+}
+
+static void ring_mask(lv_draw_buf_t *buf, const muse_avatar_pixels_t *src, const uint8_t *alpha,
+                      const muse_avatar_transform_t *t, int size, int x0, int y0)
+{
+    /* Same contain fit and the same samples as muse_avatar_blit_alpha_transform: a canvas pixel is in front of
+     * the ring when any source pixel the renderer reads for it lies within its source rows' silhouette. Derive
+     * the silhouette from the entire source row even on a partial redraw. */
+    int edge = LV_MAX(src->width, src->height);
+    int w = LV_MAX(1, src->width * (size * t->zoom_x / 1000) / edge);
+    int h = LV_MAX(1, src->height * (size * t->zoom_y / 1000) / edge);
+    int left = (size - w) / 2;
+    int top = LV_CLAMP(0, (size - h) / 2 + t->offset_y, size - h);
+    uint8_t *mask = buf->data + buf->header.stride * buf->header.h;
+    for (int y = 0; y < (int)buf->header.h; ++y, mask += buf->header.stride / 2) {
+        int row = y0 + y - top;
+        memset(mask, 0, buf->header.w);
+        if (row < 0 || row >= h) continue;
+        int upper, lower, first = src->width, end = 0;
+        ring_samples(t->filter, row, h, src->height, &upper, &lower);
+        for (int sy = upper; sy <= lower; ++sy) {
+            int offset = sy * src->width;
+            const uint8_t *a = alpha ? alpha + offset : NULL;
+            const uint16_t *rgb = src->pixels + offset;
+            int f = 0, e = src->width;
+            while (f < e && ring_background(rgb, a, f)) ++f;
+            while (e > f && ring_background(rgb, a, e - 1)) --e;
+            if (f == e) continue;
+            first = LV_MIN(first, f);
+            end = LV_MAX(end, e);
+        }
+        if (first >= end) continue;
+        int start = LV_MAX(0, left - x0), stop = LV_MIN((int)buf->header.w, left + w - x0);
+        for (int x = start; x < stop; ++x) {
+            int from, to;
+            ring_samples(t->filter, x + x0 - left, w, src->width, &from, &to);
+            if (to >= first && from < end) mask[x] = LV_OPA_COVER;
+        }
+    }
+}
+#endif
+
 static lv_result_t muse_dec_get_area(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc,
                                      const lv_area_t *full, lv_area_t *area)
 {
@@ -792,11 +1116,16 @@ static lv_result_t muse_dec_get_area(lv_image_decoder_t *dec, lv_image_decoder_d
     }
     int32_t y2 = LV_MIN(y1 + STRIP_ROWS - 1, full->y2);
     int32_t w = lv_area_get_width(full);
-    lv_draw_buf_t *buf = lv_draw_buf_reshape(dsc->user_data, LV_COLOR_FORMAT_RGB565, w, y2 - y1 + 1, LV_STRIDE_AUTO);
+    lv_draw_buf_t *buf = lv_draw_buf_reshape(dsc->user_data, STRIP_FORMAT, w, y2 - y1 + 1, LV_STRIDE_AUTO);
     if (!buf) {
         return LV_RESULT_INVALID;
     }
 #if CONFIG_MUSE_AVATAR_SYNC || CONFIG_MUSE_PIXEL_AVATAR
+#if MUSE_RING_BACKDROP
+    /* Pixel and built-in faces retain their original opaque strips. */
+    memset(buf->data + buf->header.stride * buf->header.h, LV_OPA_COVER,
+           buf->header.stride / 2 * buf->header.h);
+#endif
     bool personal = false;
     for (int i = 0; i < STRIPS; i++) {
 #if CONFIG_MUSE_PIXEL_AVATAR
@@ -810,9 +1139,16 @@ static lv_result_t muse_dec_get_area(lv_image_decoder_t *dec, lv_image_decoder_d
 #if CONFIG_MUSE_AVATAR_SYNC
         if (s_strips[i] == dsc->user_data && s_strip_images[i]) {
 #if CONFIG_MUSE_AVATAR_WHITE_MATTE
-            personal = muse_avatar_blit_alpha_transform(&s_strip_images[i]->data,muse_avatar_image_alpha(s_strip_images[i]),dsc->header.w,
+            const uint8_t *alpha = muse_avatar_image_alpha(s_strip_images[i]);
+            personal = muse_avatar_blit_alpha_transform(&s_strip_images[i]->data,alpha,dsc->header.w,
                                         &s_strip_transform[i],s_strip_background[i],(uint16_t *)buf->data,
                                         buf->header.stride / sizeof(uint16_t),full->x1,full->x2,y1,y2);
+#if MUSE_RING_BACKDROP
+            if (personal && s_strip_behind[i]) {
+                ring_mask(buf, &s_strip_images[i]->data, alpha, &s_strip_transform[i],
+                          dsc->header.w, full->x1, y1);
+            }
+#endif
 #else
             personal = muse_avatar_blit_transform(&s_strip_images[i]->data,dsc->header.w,
                                         &s_strip_transform[i],s_strip_background[i],(uint16_t *)buf->data,
@@ -854,7 +1190,7 @@ static void muse_dec_close(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc)
 static void muse_image_init(void)
 {
     s_muse_src.header.magic = LV_IMAGE_HEADER_MAGIC;
-    s_muse_src.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_muse_src.header.cf = STRIP_FORMAT;
     s_muse_src.header.w = s_canvas_px;
     s_muse_src.header.h = s_canvas_px;
     s_muse_src.header.stride = s_canvas_px * sizeof(uint16_t);
@@ -862,7 +1198,7 @@ static void muse_image_init(void)
     muse_pixel_set_size(s_canvas_px);
 
     for (int i = 0; i < STRIPS; i++) {
-        s_strips[i] = lv_draw_buf_create(s_canvas_px, STRIP_ROWS, LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
+        s_strips[i] = lv_draw_buf_create(s_canvas_px, STRIP_ROWS, STRIP_FORMAT, LV_STRIDE_AUTO);
         assert(s_strips[i]);
     }
     lv_image_decoder_t *dec = lv_image_decoder_create();
@@ -873,6 +1209,13 @@ static void muse_image_init(void)
     lv_image_decoder_set_close_cb(dec, muse_dec_close);
     dec->name = "muse";
 
+#if CONFIG_MUSE_BOARD_AI_PASSPORT
+    /* No per-cell redraw tables (9 KB) on the AI Passport: without PSRAM a
+     * voice note's upload needs that heap ("CAN'T KEEP UP"), and a full
+     * redraw per frame would take the C3's one core. Muse is drawn once and
+     * stays on its first frame (invalidate_muse). */
+    return;
+#endif
     s_cells = heap_caps_malloc(MUSE_PX_W * MUSE_PX_H * sizeof(uint16_t), MUSE_BIG_CAPS);
     bool direct = muse_pixel_cell_rgb565 && s_canvas_px >= MUSE_PX_W;
     if (!direct) {
@@ -906,6 +1249,25 @@ static int32_t rect_cells(const lv_area_t *r)
 
 static void invalidate_muse(void)
 {
+#if CONFIG_MUSE_BOARD_AI_PASSPORT
+    /* AI Passport: drawn once, then still (see muse_image_init), once there is
+     * a frame. The default avatar draws it on the first call it gets the RAM
+     * for (avatar/muse_pixel.c); until then its palette, and so every cell, is
+     * 0. A renderer without the cell accessor draws on every call. */
+    static bool drawn;
+    if (drawn) {
+        return;
+    }
+    bool frame = !muse_pixel_cell_rgb565;
+    for (int i = 0; !frame && i < MUSE_PX_W * MUSE_PX_H; i++) {
+        frame = muse_pixel_cell_rgb565(i % MUSE_PX_W, i / MUSE_PX_W) != 0;
+    }
+    if (frame) {
+        drawn = true;
+        lv_obj_invalidate(s_canvas);
+    }
+    return;
+#endif
     int size = (int)s_muse_src.header.w;
     bool direct = muse_pixel_cell_rgb565 && size >= MUSE_PX_W;
     if (!s_cells || size < MUSE_PX_W || (!direct && !s_cell_row)) {
@@ -1033,13 +1395,13 @@ static void on_touch_mic(lv_event_t *e)
 {
     switch (lv_event_get_code(e)) {
     case LV_EVENT_PRESSED:
-        if (!muse_input_talk_ok(muse_touch_real())) {
+        if (!muse_input_talk_ok(touch_real())) {
             ESP_LOGW(TAG, "talk button: a bench press: real press needed");   /* an injected one, on a release image */
             break;
         }
         s_touch_talk_down = true;
         update_tileview_swipe();
-        if (muse_touch_real()) {
+        if (touch_real()) {
             muse_input_press(MUSE_PRESS_PANEL);   /* a finger's press (a bench press counts for nothing) */
         }
         muse_input_touch_talk(true);
@@ -1082,9 +1444,56 @@ static void build_button_icons(lv_obj_t *face)
     lv_obj_align(s_aux_icon, a->align, a->x, a->y);
 }
 
+#if CONFIG_MUSE_TAP_TO_INTERRUPT
+static bool s_interrupt_armed, s_interrupt_sent;
+static lv_point_t s_interrupt_start;
+
+static bool speaking_hands_free(void)
+{
+    return muse_voice_call_view() == MUSE_VOICE_VIEW_SPEAKING && !muse_voice_ptt_call();
+}
+
+static bool interrupt_tap_allowed(void)
+{
+    return !s_dark && !muse_state_asleep() && touch_shareable() &&
+           s_indev && lv_indev_active() == s_indev && touch_real();
+}
+
+/* A finger already down when a reply starts cannot cancel it. A drag
+ * stays disarmed even if it returns to its starting point. */
+static void on_interrupt_touch(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_interrupt_armed = speaking_hands_free() && interrupt_tap_allowed();
+        if (s_interrupt_armed) lv_indev_get_point(s_indev, &s_interrupt_start);
+    } else if ((code == LV_EVENT_PRESSING || code == LV_EVENT_RELEASED) && s_interrupt_armed) {
+        lv_point_t p;
+        lv_indev_get_point(s_indev, &p);
+        if (!speaking_hands_free() || !interrupt_tap_allowed() ||
+            LV_ABS(p.x - s_interrupt_start.x) > 16 || LV_ABS(p.y - s_interrupt_start.y) > 16) {
+            s_interrupt_armed = false;
+        }
+    } else if (code == LV_EVENT_LONG_PRESSED || code == LV_EVENT_PRESS_LOST || code == LV_EVENT_SCROLL_BEGIN) {
+        s_interrupt_armed = false;
+    }
+}
+#endif
+
 static void on_canvas_clicked(lv_event_t *e)
 {
     (void)e;
+#if CONFIG_MUSE_TAP_TO_INTERRUPT
+    bool armed = s_interrupt_armed;
+    s_interrupt_armed = false;
+    if (muse_board->touch && speaking_hands_free()) {
+        if (armed && !s_interrupt_sent && !s_volume_swipe.claimed && interrupt_tap_allowed()) {
+            s_interrupt_sent = true;
+            muse_voice_call_barge_in();   /* the session task cancels and flushes */
+        }
+        return;
+    }
+#endif
     if (!s_volume_swipe.claimed) {
         muse_state_make_happy();
 #if CONFIG_MUSE_AVATAR_SYNC
@@ -1101,6 +1510,12 @@ static const lv_font_t *font_pick(const lv_font_t *full, const lv_font_t *compac
 #if CONFIG_MUSE_CJK_FONT_NOTO
 LV_FONT_DECLARE(muse_font_cjk_noto_16)
 #define CJK_FONT muse_font_cjk_noto_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO_TC
+LV_FONT_DECLARE(muse_font_cjk_noto_tc_16)
+#define CJK_FONT muse_font_cjk_noto_tc_16
+#elif CONFIG_MUSE_CJK_FONT_24
+LV_FONT_DECLARE(muse_font_cjk_24)
+#define CJK_FONT muse_font_cjk_24
 #elif CONFIG_MUSE_CJK_FONT
 LV_FONT_DECLARE(muse_font_cjk_16)
 #define CJK_FONT muse_font_cjk_16
@@ -1132,11 +1547,27 @@ static const lv_font_t *latin_caption_font(void)
 
 /* unscii-16 for captions and replies; with CONFIG_MUSE_CJK_FONT, a copy that
  * falls back to Unifont's 16x16 CJK, the same cell, for what unscii lacks.
+ * With CONFIG_MUSE_CJK_FONT_24, Noto Sans KR at 24 px is the caption font
+ * itself (it has ASCII and punctuation too, at a matching height).
  * With CONFIG_MUSE_EMOJI, the last fallback is the emoji, 16 px images two
  * cells wide. */
 static const lv_font_t *caption_font(void)
 {
-#if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
+#if CONFIG_MUSE_CJK_FONT_24
+    static lv_font_t font;
+    if (!font.get_glyph_dsc) {
+        font = muse_font_cjk_24;
+#if CONFIG_MUSE_LATIN_FONT
+        static lv_font_t cjk;   /* accented letters among the 24 px caption font */
+        cjk = muse_font_cjk_24;
+        cjk.fallback = latin_caption_font();
+        font.fallback = &cjk;
+#elif CONFIG_MUSE_EMOJI
+        font.fallback = &muse_font_emoji_16;
+#endif
+    }
+    return &font;
+#elif CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
         font = lv_font_unscii_16;
@@ -1177,8 +1608,12 @@ static int caption_band_h(void)
 #define SMALL_BAND_W 160
 #define SMALL_BAND_Y (-34)
 #else
-#define SMALL_BAND_W s_w
-#define SMALL_BAND_Y ((s_tall || s_tv) ? -30 : -3)
+/* On a round panel the band keeps every corner inside the circle, as the
+ * SpotPear's hand-set numbers do for its 240 px circle: two thirds of the
+ * width, raised so the band's bottom edge sits on that chord. */
+#define SMALL_BAND_W (muse_board->round ? 2 * (s_w / 3) : s_w)
+#define SMALL_BAND_Y (muse_board->round ? -(s_h - (int)(1.745f * (s_w / 2.0f))) \
+                                        : ((s_tall || s_tv) ? -30 : -3))
 #endif
 
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT || CONFIG_MUSE_LATEST_REPLY
@@ -1325,7 +1760,7 @@ static void build_speaker(lv_obj_t *face, int x, int y)
     lv_obj_set_style_radius(s_speaker, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(s_speaker, LV_OPA_COVER, 0);
     lv_obj_remove_flag(s_speaker, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_ext_click_area(s_speaker, 12);   /* a fingertip is bigger than the circle */
+    lv_obj_set_ext_click_area(s_speaker, SPEAKER_TOUCH_PX);   /* a fingertip is bigger than the circle */
     static const lv_event_code_t EVENTS[] = { LV_EVENT_PRESSED, LV_EVENT_LONG_PRESSED, LV_EVENT_SHORT_CLICKED,
                                               LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST };
     for (size_t i = 0; i < sizeof(EVENTS) / sizeof(EVENTS[0]); i++) {
@@ -1380,15 +1815,14 @@ static int reply_glyph_px(uint32_t letter, uint32_t next)
     return lv_font_get_glyph_width(s_answers[layout].font, letter, next) * s_answers[layout].scale;
 }
 
-/* Live captions are a rolling tail, not paged voice-note replies. Keep the
- * latest whole words visible when the larger reading font fills its box. */
-static const char *live_caption_tail(const char *text, const answer_layout_t *layout, const lv_font_t *font)
+/* Live captions are a rolling tail, not paged voice-note replies: the latest
+ * whole words of `text` that fit w x h px of `font`. */
+static const char *caption_tail(const char *text, const lv_font_t *font, int32_t line_space, int32_t w, int32_t h)
 {
     lv_point_t size;
     for (;;) {
-        lv_text_get_size(&size, text, font, 0, CAPTION_LINE_SPACE,
-                         layout->w / layout->scale, LV_TEXT_FLAG_NONE);
-        if (size.y * layout->scale <= layout->h || !*text) return text;
+        lv_text_get_size(&size, text, font, 0, line_space, w, LV_TEXT_FLAG_NONE);
+        if (size.y <= h || !*text) return text;
         const char *next = text;
         while (*next && *next != ' ' && *next != '\n') next++;
         if (!*next) {   /* a long word: discard one complete UTF-8 character */
@@ -1399,6 +1833,23 @@ static const char *live_caption_tail(const char *text, const answer_layout_t *la
         text = next;
     }
 }
+
+/* Keep the latest whole words visible when the larger reading font fills its box. */
+static const char *live_caption_tail(const char *text, const answer_layout_t *layout, const lv_font_t *font)
+{
+    return caption_tail(text, font, CAPTION_LINE_SPACE, layout->w / layout->scale, layout->h / layout->scale);
+}
+
+/* As much of a call's caption as the caption label under Muse shows, from its end. */
+static const char *caption_label_tail(const char *text)
+{
+    lv_obj_update_layout(s_caption_lbl);   /* its font and size for this caption */
+    return caption_tail(text, lv_obj_get_style_text_font(s_caption_lbl, 0),
+                        lv_obj_get_style_text_line_space(s_caption_lbl, 0), lv_obj_get_content_width(s_caption_lbl),
+                        lv_obj_get_content_height(s_caption_lbl));
+}
+
+static void update_control_hints(muse_mode_t mode);
 
 /* Switches to answer layout `which`, or back to the usual one for -1. */
 static void set_answer(int which)
@@ -1435,6 +1886,74 @@ static void set_answer(int which)
         lv_obj_set_style_text_align(s_reply_lbl, l->align, 0);
     }
     move_muse(l ? l->px : s_canvas_px, l ? l->y : s_big_y);
+    update_control_hints(muse_state_mode(NULL));
+}
+
+/* Rim hint i's box on the screen; empty unless rim_controls placed it centred (place_rim_hints). */
+static lv_area_t rim_box(int i)
+{
+    const muse_button_hint_t *h = &s_rim[i];
+    lv_area_t a = { 1, 1, 0, 0 };
+    if (h->align == LV_ALIGN_CENTER) {
+        a.x1 = (s_w - RIM_ICON_BOX) / 2 + h->x;
+        a.y1 = (s_h - RIM_ICON_BOX) / 2 + h->y;
+        a.x2 = a.x1 + RIM_ICON_BOX - 1;
+        a.y2 = a.y1 + RIM_ICON_BOX - 1;
+    }
+    return a;
+}
+
+/* Whether a and b come closer than `gap` px apart (0: overlap). */
+static bool areas_near(const lv_area_t *a, const lv_area_t *b, int gap)
+{
+    return a->x1 <= a->x2 && b->x1 <= b->x2 && a->x1 <= b->x2 + gap && b->x1 <= a->x2 + gap &&
+           a->y1 <= b->y2 + gap && b->y1 <= a->y2 + gap;
+}
+
+/* How wide a line centred across rows y1-y2 can be, up to w, RIM_CLEAR from any rim icon on those rows. */
+static int rim_line_w(int w, int y1, int y2)
+{
+    for (int i = 0; i < 3; i++) {
+        lv_area_t a = rim_box(i);
+        if (a.x1 > a.x2 || a.y1 > y2 || a.y2 < y1) {
+            continue;
+        }
+        int half = a.x1 >= s_w / 2 ? a.x1 - RIM_CLEAR - s_w / 2 : s_w / 2 - 1 - RIM_CLEAR - a.x2;
+        w = 2 * half < w ? 2 * half : w;
+    }
+    return w > 0 ? w : 0;
+}
+
+/* Whether rim icon i comes within RIM_CLEAR of the home's Speaker or Call button, or Call's hold ring (both alike). */
+static bool rim_cuts_button(int i)
+{
+    lv_area_t a = rim_box(i);
+    int r = (s_hg.call_ring_d > s_hg.button_d ? s_hg.call_ring_d : s_hg.button_d) / 2 + RIM_CLEAR;
+    for (int side = -1; side <= 1; side += 2) {
+        int cx = s_w / 2 + side * s_hg.button_x, cy = s_h / 2 + s_hg.button_y;
+        int dx = cx < a.x1 ? a.x1 - cx : cx > a.x2 ? cx - a.x2 : 0;
+        int dy = cy < a.y1 ? a.y1 - cy : cy > a.y2 ? cy - a.y2 : 0;
+        if (dx * dx + dy * dy < r * r) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The rim hints beside their keys; on the home, one a turned screen puts in Speaker or Call moves off it along y. */
+static void place_rim_hints(void)
+{
+    if (!muse_board->rim_controls) {
+        return;
+    }
+    s_rim[0] = muse_board->talk_hint;
+    s_rim[1] = muse_board->speaker_hint;
+    s_rim[2] = muse_board->power_hint;
+    for (int i = 0; i < 3; i++) {
+        while (s_home && s_rim[i].align == LV_ALIGN_CENTER && rim_cuts_button(i)) {
+            s_rim[i].y += s_rim[i].y > s_hg.button_y ? 1 : -1;
+        }
+    }
 }
 
 /* Whether a reply `w` px wide fits across the screen `y` px from the centre. */
@@ -1459,6 +1978,20 @@ static int reply_bottom(int w, int ring_in)
     return bottom;
 }
 
+/* How far down a read page `w` px wide from `top` can reach: as reply_bottom, and clear of the rim icons. */
+static int read_bottom(int w, int top, int ring_in)
+{
+    int bottom = reply_bottom(w, ring_in);
+    for (int i = 0; i < 3; i++) {
+        lv_area_t a = rim_box(i);
+        lv_area_t page = { s_w / 2 - w / 2, s_h / 2 + top, s_w / 2 + w / 2 - 1, s_h / 2 + bottom - 1 };
+        if (areas_near(&a, &page, RIM_CLEAR)) {
+            bottom = a.y1 - RIM_CLEAR - s_h / 2;
+        }
+    }
+    return bottom;
+}
+
 static void set_reply_box(answer_layout_t *l, int cols, int lines, int top, int cw, int pitch)
 {
     l->cols = cols;
@@ -1468,62 +2001,309 @@ static void set_reply_box(answer_layout_t *l, int cols, int lines, int top, int 
     l->top = top;
 }
 
-/* The hint icons a layout's reply would cover go while it's up. */
-static void add_hides(answer_layout_t *l, int n)
+static lv_area_t reply_area(const answer_layout_t *l)
 {
     lv_area_t box = {
         .x1 = s_w / 2 - l->w / 2, .y1 = s_h / 2 + l->top,
         .x2 = s_w / 2 + l->w / 2 - 1, .y2 = s_h / 2 + l->top + l->h - 1,
     };
+    return box;
+}
+
+/* A reply page comes within RIM_CLEAR of a rim icon. */
+static bool reply_meets_rim(const answer_layout_t *l)
+{
+    lv_area_t page = reply_area(l);
+    for (int i = 0; i < 3; i++) {
+        lv_area_t a = rim_box(i);
+        if (areas_near(&a, &page, RIM_CLEAR)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Rim icon i is under the reply page showing: read pages keep clear of the rim icons, the heard band mostly can't. */
+static bool rim_under_reply(int i)
+{
+    if (s_answer < 0) {
+        return false;
+    }
+    lv_area_t page = reply_area(&s_answers[s_answer]), a = rim_box(i);
+    return areas_near(&a, &page, 0);
+}
+
+#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
+#define CALL_HINT_FONT (&lv_font_montserrat_14)
+
+/* A label's text as drawn: its widest line, from the capitals' top to the last line's bottom. */
+static lv_area_t text_area(lv_obj_t *l)
+{
+    lv_area_t c;
+    lv_obj_get_content_coords(l, &c);
+    const lv_font_t *f = lv_obj_get_style_text_font(l, 0);
+    lv_point_t sz;
+    lv_text_get_size(&sz, lv_label_get_text(l), f, lv_obj_get_style_text_letter_space(l, 0),
+                     lv_obj_get_style_text_line_space(l, 0), lv_area_get_width(&c), LV_TEXT_FLAG_NONE);
+    lv_font_glyph_dsc_t g;
+    int cap = lv_font_get_glyph_dsc(f, &g, 'H', 0) ? f->line_height - f->base_line - (g.ofs_y + g.box_h) : 0;
+    int w = sz.x < lv_area_get_width(&c) ? sz.x : lv_area_get_width(&c);
+    lv_text_align_t align = lv_obj_get_style_text_align(l, 0);
+    lv_area_t t = c;
+    t.x1 = align == LV_TEXT_ALIGN_CENTER ? c.x1 + (lv_area_get_width(&c) - w) / 2
+           : align == LV_TEXT_ALIGN_RIGHT ? c.x2 + 1 - w : c.x1;
+    t.x2 = t.x1 + w - 1;
+    t.y1 = c.y1 + cap;
+    t.y2 = c.y1 + sz.y - 1;
+    return t;
+}
+
+/* A label showing under o, but skip, whose text comes within RIM_CLEAR of a. */
+static bool label_near(lv_obj_t *o, lv_obj_t *skip, const lv_area_t *a)
+{
+    for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++) {
+        lv_obj_t *c = lv_obj_get_child(o, (int32_t)i);
+        if (c == skip || lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) {
+            continue;
+        }
+        if (lv_obj_check_type(c, &lv_label_class) && lv_label_get_text(c)[0]) {
+            lv_area_t box;
+            lv_obj_get_coords(c, &box);
+            if (areas_near(&box, a, RIM_CLEAR) && lv_obj_is_visible(c)) {
+                box = text_area(c);
+                if (areas_near(&box, a, RIM_CLEAR)) {
+                    return true;
+                }
+            }
+        }
+        if (label_near(c, skip, a)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Where a call hint's text goes, its label centred on (x, y) from the screen's centre: its widest line, from the
+ * capitals' top to the last line's bottom. *inside: every line's letters (capitals' top to the baseline; none
+ * descends) inside the ring. *box_y1: the label's top, over its first line's ascenders. */
+static lv_area_t call_hint_area(const char *text, int x, int y, bool *inside, int *box_y1)
+{
+    const lv_font_t *f = CALL_HINT_FONT;
+    const int lh = lv_font_get_line_height(f), base = lh - f->base_line;
+    lv_font_glyph_dsc_t g;
+    const int cap = lv_font_get_glyph_dsc(f, &g, 'H', 0) ? base - (g.ofs_y + g.box_h) : 0;
+    int n = 1, widest = 0;
+    for (const char *p = text; *p; p++) {
+        n += *p == '\n';
+    }
+    const int top = (s_h - n * lh) / 2 + y - s_h / 2;
+    const char *line = text;
+    *inside = true;
+    for (int i = 0; i < n; i++) {
+        const char *end = strchr(line, '\n');
+        int len = end ? (int)(end - line) : (int)strlen(line);
+        char one[40];
+        snprintf(one, sizeof(one), "%.*s", len, line);
+        lv_point_t sz;
+        lv_text_get_size(&sz, one, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        int y1 = top + i * lh + cap, y2 = top + i * lh + base;
+        int fx = abs(x) + (sz.x + 1) / 2, fy = abs(y1) > abs(y2) ? abs(y1) : abs(y2);   /* its far corner */
+        *inside = *inside && fx * fx + fy * fy <= s_ring_in * s_ring_in;
+        widest = sz.x > widest ? sz.x : widest;
+        line = end ? end + 1 : line + len;
+    }
+    lv_area_t a;
+    a.x1 = (s_w - widest) / 2 + x;
+    a.x2 = a.x1 + widest - 1;
+    a.y1 = s_h / 2 + top + cap;
+    a.y2 = s_h / 2 + top + n * lh - 1;
+    *box_y1 = s_h / 2 + top;
+    return a;
+}
+
+/* A call hint's text centred on (x, y) has room: inside the ring; RIM_CLEAR from every rim icon, its own too, from
+ * every other label showing and, on the home, from Speaker and Call's hold ring; and under no reply page. */
+static bool call_hint_fits(lv_obj_t *self, const char *text, int x, int y)
+{
+    bool inside;
+    int box_y1;
+    lv_area_t a = call_hint_area(text, x, y, &inside, &box_y1);
+    if (!inside) {
+        return false;
+    }
+    for (int i = 0; i < 3; i++) {
+        lv_area_t b = rim_box(i);
+        if (areas_near(&a, &b, RIM_CLEAR)) {
+            return false;
+        }
+    }
+    int r = (s_hg.call_ring_d > s_hg.button_d ? s_hg.call_ring_d : s_hg.button_d) / 2 + RIM_CLEAR;
+    for (int side = -1; s_home && side <= 1; side += 2) {
+        int cx = s_w / 2 + side * s_hg.button_x, cy = s_h / 2 + s_hg.button_y;
+        int dx = cx < a.x1 ? a.x1 - cx : cx > a.x2 ? cx - a.x2 : 0;
+        int dy = cy < box_y1 ? box_y1 - cy : cy > a.y2 ? cy - a.y2 : 0;   /* the whole label: ascenders too */
+        if (dx * dx + dy * dy < r * r) {
+            return false;
+        }
+    }
+    lv_area_t page = s_answer >= 0 ? reply_area(&s_answers[s_answer]) : (lv_area_t){ 1, 1, 0, 0 };
+    return !areas_near(&a, &page, 0) && !label_near(lv_screen_active(), self, &a) &&
+           !label_near(lv_layer_top(), self, &a);
+}
+
+static lv_point_t s_call_hint_at[2];   /* where each sits, as call_hint_fits takes it (place_call_hint) */
+
+/* The first place beside rim icon i where its hint fits: on the screen's centre side, pushed out towards the rim
+ * clear of the avatar's sparkles (CALL_HINT_OUT), then less and in past the icon for a wide line; the same on the
+ * rim side; then level with the icon on the centre side. False where none fits: it stays hidden. */
+static bool place_call_hint(int i)
+{
+    lv_obj_t *lbl = i ? s_end_hint_lbl : s_talk_hint_lbl;
+    const muse_button_hint_t *t = &s_rim[i];
+    const char *text = lv_label_get_text(lbl);
+    if (t->align != LV_ALIGN_CENTER || !text[0]) {
+        return false;
+    }
+    lv_point_t sz;
+    lv_text_get_size(&sz, text, CALL_HINT_FONT, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    const int out = t->x < 0 ? -1 : 1, centre = t->y < 0 ? 1 : -1;
+    static const int SHIFT[] = { CALL_HINT_OUT, CALL_HINT_OUT / 2, 0, -CALL_HINT_OUT / 2, -CALL_HINT_OUT };
+    static const int APART[] = { 36, 44 };   /* the icon's centre to the hint's */
+    lv_point_t spots[2 * 2 * 5 + 1];
+    int n = 0;
+    for (int side = 0; side < 2; side++) {
+        for (int k = 0; k < 2; k++) {
+            for (int s = 0; s < 5; s++) {
+                spots[n++] = (lv_point_t){ t->x + out * SHIFT[s], t->y + (side ? -centre : centre) * APART[k] };
+            }
+        }
+    }
+    spots[n++] = (lv_point_t){ t->x - out * (18 + RIM_CLEAR + (sz.x + 1) / 2 + 1), t->y };
+    for (int k = 0; k < n; k++) {
+        if (call_hint_fits(lbl, text, spots[k].x, spots[k].y)) {
+            s_call_hint_at[i] = spots[k];
+            lv_obj_align(lbl, LV_ALIGN_CENTER, spots[k].x, spots[k].y);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A call hint shows with its rim icon where it has room: where it is while that still fits (a label can come or
+ * grow), else the next place that does. Each frame of a push-to-talk call; nothing else outside one. */
+static void show_call_hints(void)
+{
+    if (!s_talk_hint_lbl) {
+        return;
+    }
+    lv_obj_t *const lbls[2] = { s_talk_hint_lbl, s_end_hint_lbl }, *const icons[2] = { s_ptt_hint, s_spk_hint };
+    for (int i = 0; i < 2; i++) {
+        bool show = s_call_hint_on && !lv_obj_has_flag(icons[i], LV_OBJ_FLAG_HIDDEN);
+        if (show && !(s_call_hint_fits[i] &&
+                      call_hint_fits(lbls[i], lv_label_get_text(lbls[i]), s_call_hint_at[i].x, s_call_hint_at[i].y))) {
+            show = s_call_hint_fits[i] = place_call_hint(i);
+        }
+        lv_obj_set_flag(lbls[i], LV_OBJ_FLAG_HIDDEN, !show);
+    }
+}
+#endif
+
+/* o's box as it is with its tile showing, as the layouts' areas are: also while the tileview shows another page. */
+static lv_area_t tile_coords(lv_obj_t *o)
+{
+    lv_area_t a, tile;
+    lv_obj_get_coords(o, &a);
+    lv_obj_get_coords(lv_obj_get_parent(o), &tile);
+    lv_area_move(&a, -tile.x1, -tile.y1);
+    return a;
+}
+
+/* The hint icons a layout's reply would cover go while it's up. */
+static void add_hides(answer_layout_t *l, int n)
+{
+    lv_area_t box = reply_area(l);
     lv_obj_t *const hints[] = { s_mic_icon, s_aux_icon };
     for (size_t i = 0; i < 2; i++) {
         if (!hints[i]) {
             continue;   /* no aux icon on this board */
         }
-        lv_area_t a;
-        lv_obj_get_coords(hints[i], &a);
+        lv_area_t a = tile_coords(hints[i]);
         if (a.x1 <= box.x2 && a.x2 >= box.x1 && a.y1 <= box.y2 && a.y2 >= box.y1) {
             l->hides[n++] = hints[i];
         }
     }
 }
 
-/* Montserrat `base` for a reply page, falling back to what draws the letters
- * it lacks: the screen language's, or the caption's CJK, accented ones or emoji.
- * `copy` holds the font when it needs one of its own. */
-static const lv_font_t *reply_font(const lv_font_t *base, lv_font_t *copy)
+/* Each reply's hides past the read page's state and name (build_answer): the hints where they are now. */
+static void hide_hints_under_replies(void)
 {
+    s_answers[ANSWER_READ].hides[2] = s_answers[ANSWER_READ].hides[3] = NULL;
+    memset(s_answers[ANSWER_HEARD].hides, 0, sizeof(s_answers[ANSWER_HEARD].hides));
+    add_hides(&s_answers[ANSWER_READ], 2);
+    add_hides(&s_answers[ANSWER_HEARD], 0);
+}
+
+/* Where a read page may start: under Muse's small picture and the speaker, swollen, centred spk_y from the
+ * screen's centre. */
+static int read_top_under(int spk_y)
+{
+    int spk_bottom = spk_y + (SPEAKER_PX + SPEAKER_GROW_PX) / 2;
+    return (s_read_art > spk_bottom ? s_read_art : spk_bottom) + 8;
+}
+
+/* Montserrat `base` for a reply page, falling back to what draws the letters
+ * it lacks: the screen language's, then the caption's CJK, accented ones or
+ * emoji. `copy` holds the fonts when it needs its own: the base's, and the
+ * language's letters', whose chain ends there. */
+static const lv_font_t *reply_font(const lv_font_t *base, lv_font_t copy[2])
+{
+#if CONFIG_MUSE_CJK_FONT
+    const lv_font_t *rest = caption_font();
+#elif CONFIG_MUSE_LATIN_FONT
+    const lv_font_t *rest = latin_caption_font();
+#elif CONFIG_MUSE_EMOJI
+    const lv_font_t *rest = &muse_font_emoji_16;
+#else
+    const lv_font_t *rest = NULL;
+#endif
     const lv_font_t *font = muse_lang_montserrat(base);
-    if (font != base) {
+    if (!rest) {
+        (void)copy;
         return font;
     }
-#if CONFIG_MUSE_CJK_FONT
-    *copy = *base;
-    copy->fallback = caption_font();
-    return copy;
-#elif CONFIG_MUSE_LATIN_FONT
-    *copy = *base;
-    copy->fallback = latin_caption_font();
-    return copy;
-#elif CONFIG_MUSE_EMOJI
-    *copy = *base;
-    copy->fallback = &muse_font_emoji_16;
-    return copy;
-#else
-    (void)copy;
-    return base;
+    copy[0] = *base;
+    copy[0].fallback = rest;
+    if (font != base) {
+        copy[1] = *font->fallback;   /* the language's letters, at this size */
+        copy[1].fallback = rest;
+        copy[0].fallback = &copy[1];
+    }
+#if CONFIG_MUSE_CJK_FONT_24
+    /* The 24 px caption font needs its 28 px line box (and 6 px below the
+     * baseline) under the smaller Montserrat bases too, with or without the
+     * language's letters between: the label's own font sets every line's box
+     * and baseline, so without them Korean lines would overlap their
+     * neighbours. */
+    if (copy[0].line_height < rest->line_height) {
+        copy[0].line_height = rest->line_height;
+    }
+    if (copy[0].base_line < rest->base_line) {
+        copy[0].base_line = rest->base_line;
+    }
 #endif
+    return &copy[0];
 }
 
 /*
  * The read layout for Text size `size`: the biggest page of reply text that
  * fits inside the ring under Muse and the speaker button. Extra large is
- * unscii-16, doubled on screens 400 px and wider, as replies were before the
- * setting; the others are Montserrat 14, 16, 20 and 28.
+ * unscii-16 (or the 24 px caption font with CONFIG_MUSE_CJK_FONT_24),
+ * doubled on screens 400 px and wider, as replies were before the setting;
+ * the others are Montserrat 14, 16, 20 and 28.
  */
 static void layout_read(int size)
 {
-    static lv_font_t copies[4];
+    static lv_font_t copies[4][2];
     static const lv_font_t *const SIZES[] = {
         [MUSE_TEXT_XSMALL] = &lv_font_montserrat_14,
         [MUSE_TEXT_SMALL] = &lv_font_montserrat_16,
@@ -1534,12 +2314,18 @@ static void layout_read(int size)
     s_read_size = size;
     l->own_font = size < MUSE_TEXT_XLARGE;
     if (l->own_font) {
-        l->font = reply_font(SIZES[size], &copies[size]);
+        l->font = reply_font(SIZES[size], copies[size]);
         l->scale = 1;
     } else {
         l->font = caption_font();
+#if CONFIG_MUSE_CJK_FONT_24
+        /* The 24 px caption font is already large; doubling it would leave
+         * only a line or two on the panel. */
+        l->scale = 1;
+#else
         /* Rim hints fix a narrow reading column; doubled letters wouldn't fit it. */
         l->scale = s_w >= 400 && !muse_board->rim_controls ? 2 : 1;
+#endif
     }
     int ring_in = s_ring_in, top = s_read_top;
     int cw = lv_font_get_glyph_width(l->font, 'M', ' ') * l->scale;
@@ -1548,22 +2334,37 @@ static void layout_read(int size)
     /* The widest page isn't the biggest: a round screen narrows towards the bottom. */
     /* Keep read replies in a central column clear of dedicated rim hints:
      * 13 of unscii-16's cells wide, at every size. */
+#if CONFIG_MUSE_CJK_FONT_24
+    int max_cols = muse_board->rim_controls ? 13 * 16 / cw : (s_w - 32) / cw;
+#else
     int max_cols = muse_board->rim_controls ? 13 * 16 / cw : 24;
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     max_cols = s_w / cw;   /* columns of its widest letter: the page fills the screen's width */
 #endif
+#if CONFIG_MUSE_CJK_FONT_24
+    int hangul_w = lv_font_get_glyph_width(caption_font(), 0xAC00, 0) * l->scale;
+#endif
     for (int c = 4; c <= max_cols && fits_across(c * cw, top, ring_in); c++) {
-        int n = (reply_bottom(c * cw, ring_in) - top + CAPTION_LINE_SPACE) / pitch;
+        int n = (read_bottom(c * cw, top, ring_in) - top + CAPTION_LINE_SPACE) / pitch;
         /* A third of the caption spare for characters wider than a byte. */
         while ((c + 1) * n > MUSE_CAPTION_MAX * 2 / 3) {
             n--;
         }
+#if CONFIG_MUSE_CJK_FONT_24
+        /* Hangul is three bytes a character; keep a whole page inside the
+         * caption buffer (and its newlines) so no line is cut off. */
+        int hangul_per_line = hangul_w > 0 ? c * cw / hangul_w : 0;
+        while (n > 1 && (3 * hangul_per_line + 1) * n > MUSE_CAPTION_MAX) {
+            n--;
+        }
+#endif
         if (c * n > l->cols * l->lines) {
             set_reply_box(l, c, n, top, cw, pitch);
         }
     }
     /* Centre the reading area between the avatar and the round bezel. */
-    int available = reply_bottom(l->w, ring_in) - top;
+    int available = read_bottom(l->w, top, ring_in) - top;
     l->top = top + (available - l->h) / 2;
     ESP_LOGI(TAG, "read pages at text size %d: %d x %d", size, l->cols, l->lines);
 }
@@ -1598,12 +2399,25 @@ static void build_answer(lv_obj_t *face, int ring_in)
     int h = 3 * pitch - CAPTION_LINE_SPACE;
     int art_bottom = l->y + l->px / 2 - ART_BLANK_ROWS * cell;
     set_reply_box(l, CAPTION_W / cw, 3, reply_bottom(CAPTION_W, ring_in) - h, cw, pitch);
+#if CONFIG_MUSE_CJK_FONT_24
+    for (int c = CAPTION_W / cw; c > l->cols; c--) {   /* CAPTION_W already spans 16 Hangul cells */
+#else
     for (int c = 24; c > l->cols; c--) {   /* wider if it still clears Muse */
+#endif
         int top = reply_bottom(c * cw, ring_in) - h;
         if (top >= art_bottom + 6 && fits_across(c * cw, top, ring_in)) {
             set_reply_box(l, c, 3, top, cw, pitch);
             break;
         }
+    }
+    /* Up to a column narrower than the caption width where that clears the rim icons (the StopWatch upside down);
+     * else an icon under it hides while it's up (update_control_hints). */
+    const answer_layout_t wide = *l;
+    for (int c = l->cols - 1; c >= CAPTION_W / cw - 1 && reply_meets_rim(l); c--) {
+        set_reply_box(l, c, 3, reply_bottom(c * cw, ring_in) - h, cw, pitch);
+    }
+    if (reply_meets_rim(l)) {
+        *l = wide;
     }
     if (l->top < art_bottom + 6) {
         l->y -= art_bottom + 6 - l->top;   /* no room under Muse: it moves up */
@@ -1615,8 +2429,10 @@ static void build_answer(lv_obj_t *face, int ring_in)
     l->px = MUSE_PX_W * MINI_CELL_PX;
     l->y = status_bottom + 2 + l->px / 2;   /* its sparkles clear of the status line */
     l->align = LV_TEXT_ALIGN_CENTER;
-    art_bottom = l->y + l->px / 2 - ART_BLANK_ROWS * MINI_CELL_PX;
-    s_read_top = (art_bottom > spk_y + spk_r ? art_bottom : spk_y + spk_r) + 8;
+    s_read_art = l->y + l->px / 2 - ART_BLANK_ROWS * MINI_CELL_PX;
+    s_spk_x = spk_x;
+    s_spk_y = spk_y;
+    s_read_top = read_top_under(spk_y);
     layout_read(muse_settings_text_size());
     ESP_LOGI(TAG, "reply pages: %d x %d heard", s_answers[ANSWER_HEARD].cols, s_answers[ANSWER_HEARD].lines);
 
@@ -1643,8 +2459,7 @@ static void build_answer(lv_obj_t *face, int ring_in)
         s_answers[ANSWER_READ].hides[0] = s_state_lbl;
         s_answers[ANSWER_READ].hides[1] = s_name_lbl;   /* the reply takes the top too */
     }
-    add_hides(&s_answers[ANSWER_READ], 2);
-    add_hides(&s_answers[ANSWER_HEARD], 0);
+    hide_hints_under_replies();
 }
 
 /*
@@ -2071,8 +2886,8 @@ static void build_screen(void)
      * whose blank bottom rows can tuck in behind the meter.
      */
     int ring_in = (s_w < s_h ? s_w : s_h) / 2 - 10;   /* the ring's inner edge */
-    int cap_h = 2 * lv_font_get_line_height(&lv_font_unscii_16) + CAPTION_LINE_SPACE;
-    int cap_bottom = 179;                              /* a 466 px circle's; fine for rectangles */
+    int cap_h = 2 * lv_font_get_line_height(caption_font()) + CAPTION_LINE_SPACE;
+    int cap_bottom = CAPTION_BOTTOM;
     if (muse_board->round) {
         cap_bottom = (int)sqrtf((float)(ring_in * ring_in - CAPTION_W * CAPTION_W / 4)) - 3;
     }
@@ -2104,6 +2919,9 @@ static void build_screen(void)
     s_muse_y = s_big_y;
     lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_canvas, on_canvas_clicked, LV_EVENT_CLICKED, NULL);
+#if CONFIG_MUSE_TAP_TO_INTERRUPT
+    if (muse_board->touch) lv_obj_add_event_cb(s_canvas, on_interrupt_touch, LV_EVENT_ALL, NULL);
+#endif
     if (muse_board->touch && muse_board->audio_init && !s_home) {   /* not on the v1.0 home: see build_screen's face */
         lv_obj_add_event_cb(s_canvas, on_volume_swipe, LV_EVENT_ALL, NULL);
     }
@@ -2151,11 +2969,21 @@ static void build_screen(void)
     /* Under the state, which a small screen draws in unscii-8 or, with accented
      * letters, the caption font's 16 px (update_status). */
     int state_h = lv_font_get_line_height(muse_lang_label_font(muse_lang_status("READY"), &lv_font_unscii_8));
-    lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 88 : s_small ? 24 + state_h : 60 + s_dy);
+    int name_y = muse_board->rim_controls ? 88 : s_small ? 24 + state_h : 60 + s_dy;
+#if CONFIG_MUSE_CJK_FONT_24
+    if (!muse_board->rim_controls && !s_small) {
+        /* The state label may be in the 24 px CJK font (28 px line box): start the name below it. */
+        name_y = 40 + s_dy + lv_font_get_line_height(&muse_font_cjk_24);
+    }
+#endif
+    lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, name_y);
     if (muse_board->rim_controls) {
-        /* Safe chord below the round panel's top, not the full 466 px width. */
-        lv_obj_set_size(s_state_lbl, 280, lv_font_get_line_height(&lv_font_unscii_16));
-        lv_obj_set_size(s_name_lbl, 280, lv_font_get_line_height(&lv_font_unscii_16));
+        /* Safe chord below the round panel's top, not the full 466 px width, and clear of the rim icons on the rows
+         * each line's text takes (the state's Montserrat 20 runs below its box). */
+        int line_h = lv_font_get_line_height(&lv_font_unscii_16);
+        int text_h = lv_font_get_line_height(lv_obj_get_style_text_font(s_state_lbl, 0));
+        lv_obj_set_size(s_state_lbl, rim_line_w(280, 64, 64 + (text_h > line_h ? text_h : line_h) - 1), line_h);
+        lv_obj_set_size(s_name_lbl, rim_line_w(280, 88, 88 + line_h - 1), line_h);
         lv_label_set_long_mode(s_state_lbl, LV_LABEL_LONG_MODE_DOTS);
         lv_label_set_long_mode(s_name_lbl, LV_LABEL_LONG_MODE_DOTS);
     }
@@ -2275,7 +3103,7 @@ static void build_screen(void)
         return;
     }
     /* Fixed height: a longer caption ends in dots rather than growing into the ring. */
-    lv_obj_set_size(s_caption_lbl, CAPTION_W, cap_h);
+    lv_obj_set_size(s_caption_lbl, rim_line_w(CAPTION_W, s_h / 2 + cap_top, s_h / 2 + cap_top + cap_h - 1), cap_h);
     lv_obj_set_style_text_line_space(s_caption_lbl, CAPTION_LINE_SPACE, 0);
     lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_align(s_caption_lbl, LV_ALIGN_CENTER, 0, cap_top + cap_h / 2);
@@ -2539,51 +3367,101 @@ static void wg1200_swipe_release(void);
 static int64_t s_press_us;
 
 static void swipe_sample(void);
+static void swipe_lift(void);
 static muse_swipe_t s_swipe;
+static lv_indev_t *s_swipe_indev;   /* the pointer this touch is on: the panel's (s_indev) or the cable mirror's */
 
 static void on_any_release(lv_event_t *e)
 {
     (void)e;
     s_press_us = 0;
-    swipe_sample();   /* the lift's own point, then up (its swiped stays for the click events after it) */
-    s_swipe.down = false;
+    swipe_lift();   /* the lift's own point, then up (its swiped stays for the click events after it) */
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     wg1200_swipe_release();
 #endif
 }
 
+/* Every pointer that's down, the panel's or the mirror's, ends its press with no click when it lifts (LVGL holds a
+ * press on what it touched first, whatever came over it since). LVGL sends that lift no RELEASED, so the touch's
+ * own tracking ends here (on_any_release's), all but its contact time: a stuck panel stays stuck (ui_inactive_ms
+ * sees the lift). A fresh touch isn't affected. */
+static void drop_held_touch(void)
+{
+    bool any = false;
+    for (lv_indev_t *i = lv_indev_get_next(NULL); i; i = lv_indev_get_next(i)) {
+        if (lv_indev_get_type(i) == LV_INDEV_TYPE_POINTER && lv_indev_get_state(i) == LV_INDEV_STATE_PRESSED) {
+            lv_indev_wait_release(i);
+            any = true;
+        }
+    }
+    if (any) {
+        s_swipe.down = false;
+        muse_home_touch_lost();
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+        muse_call_touch_lost();
+#endif
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+        s_swipe_eligible = false;   /* no weather card from a swipe that never lifted */
+#endif
+    }
+}
+
 /* ---- a swipe that starts on a control is a swipe (muse_swipe.h) ---- */
 
 static bool s_swipe_told;   /* this touch's "a swipe" line went */
+/* The touch now down is a swipe (muse_ui_touch_swiped's, at its last sample): read from any task (muse_ui_swiping). */
+static volatile bool s_swiping;
+/* The prompts' showing as this touch went down (as s_ok_seq: a finger's where it was last read lifted, an injected
+ * touch's made then): the back gesture dismisses only a prompt on show before its finger went down. */
+static uint32_t s_swipe_seq;
 
 /* The pointer's sample now (LVGL's last read of the panel) into the swipe
  * tracker: at its touch-down and lift (the indev's events), on a timer at
  * LVGL's read period while it's down, and whenever a control asks. LVGL task. */
 static void swipe_sample(void)
 {
-    if (!s_indev || !s_swipe.down) {
+    if (!s_swipe_indev || !s_swipe.down) {
         return;
     }
     lv_point_t p;
-    lv_indev_get_point(s_indev, &p);
+    lv_indev_get_point(s_swipe_indev, &p);
     muse_swipe_sample(&s_swipe, true, p.x, p.y);
+    s_swiping = s_swipe.swiped || lv_indev_get_scroll_obj(s_swipe_indev);
 }
 
-static void swipe_down(void)
+static void swipe_down(lv_indev_t *indev)
 {
     lv_point_t p = { 0 };
-    if (s_indev) {
-        lv_indev_get_point(s_indev, &p);
+    s_swipe_indev = indev;
+    if (indev) {
+        lv_indev_get_point(indev, &p);
     }
     s_swipe.down = false;   /* a new touch, whatever the last lift's sample was */
     muse_swipe_sample(&s_swipe, true, p.x, p.y);
+    s_swiping = false;
     s_swipe_told = false;
+    s_swipe_seq = touch_real() ? muse_input_touch_press_seq() : muse_input_touch_now();
+}
+
+/* The touch lifts (its indev's RELEASED; a press ended as lost never gets here): the lift's own point, then up. The
+ * pairing prompt: a swipe is the back gesture, at its lift (never while its finger is still down), if its finger went
+ * down after the prompt was on show (its showing read as it went down, s_swipe_seq). LVGL task. */
+static void swipe_lift(void)
+{
+    bool swiped = muse_ui_touch_swiped();
+    s_swipe.down = false;
+    s_swiping = false;
+    bool dismissed = false;
+    if (swiped && muse_link_state() == MUSE_LINK_CONFIRM && muse_link_confirm_dismiss_touch(s_swipe_seq, &dismissed)
+        && dismissed) {
+        muse_state_set_caption("Not now");
+    }
 }
 
 static void swipe_tick(lv_timer_t *t)
 {
     (void)t;
-    if (s_indev && lv_indev_get_state(s_indev) == LV_INDEV_STATE_PRESSED) {
+    if (s_swipe_indev && lv_indev_get_state(s_swipe_indev) == LV_INDEV_STATE_PRESSED) {
         swipe_sample();
     }
 }
@@ -2591,7 +3469,12 @@ static void swipe_tick(lv_timer_t *t)
 bool muse_ui_touch_swiped(void)
 {
     swipe_sample();
-    return s_swipe.swiped || (s_indev && s_swipe.down && lv_indev_get_scroll_obj(s_indev));
+    return s_swipe.swiped || (s_swipe_indev && s_swipe.down && lv_indev_get_scroll_obj(s_swipe_indev));
+}
+
+bool muse_ui_swiping(void)
+{
+    return s_swiping;
 }
 
 /* Before a click, short click or long press reaches the control under a
@@ -2604,13 +3487,11 @@ static void on_swipe_click(lv_event_t *e)
         return;
     }
     (void)e;   /* an indev event's param is the object, not the indev */
-    lv_indev_stop_processing(s_indev);
+    lv_indev_stop_processing(s_swipe_indev);
     if (!s_swipe_told) {
         s_swipe_told = true;
         ESP_LOGI(TAG, "touch: a swipe (%d px), the control under its start gets no tap or hold", s_swipe.max);
-        if (muse_link_state() == MUSE_LINK_CONFIRM && muse_link_confirm_dismiss()) {
-            muse_state_set_caption("Not now");   /* the pairing prompt: a swipe is the back gesture */
-        }
+        /* The pairing prompt: the back gesture, at the swipe's lift (swipe_lift). */
     }
 }
 
@@ -2619,6 +3500,13 @@ static void on_swipe_click(lv_event_t *e)
 static uint32_t ui_inactive_ms(void)
 {
     uint32_t idle = lv_display_get_inactive_time(NULL);
+    bool down = false;
+    for (lv_indev_t *i = lv_indev_get_next(NULL); i; i = lv_indev_get_next(i)) {
+        down |= lv_indev_get_type(i) == LV_INDEV_TYPE_POINTER && lv_indev_get_state(i) == LV_INDEV_STATE_PRESSED;
+    }
+    if (!down) {
+        s_press_us = 0;   /* a dropped touch lifted (LVGL sends that lift no RELEASED) */
+    }
     int64_t since = s_press_us;
     if (since) {
         int64_t held = (esp_timer_get_time() - since) / 1000;
@@ -2635,11 +3523,15 @@ static uint32_t ui_inactive_ms(void)
     return idle;
 }
 
-static void swipe_down(void);
+static void swipe_down(lv_indev_t *indev);
 
 static void on_any_press(lv_event_t *e)
 {
     s_press_us = esp_timer_get_time();
+    /* Every touch starts the swipe tracker on its own pointer (this callback's user data: the panel's or the mirror's),
+     * the update card's too: a swipe before the card was on show is that touch's, never this one's (its swiped stays
+     * readable only until the next touch-down). */
+    swipe_down(lv_event_get_user_data(e));
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     if (s_pair_ok == PAIR_OK_UPDATE && muse_local_press_prompting() && atomic_load(&s_ask_shown)) {
         /* The update card's Confirm, a real tap on it, confirms the update (on_pair_ok, at the tap's release on the
@@ -2663,7 +3555,9 @@ static void on_any_press(lv_event_t *e)
             muse_state_poke();
             return;   /* to Confirm: its tap confirms (on_pair_ok) */
         } else {
-            muse_local_press_cancel("a touch elsewhere on the update card");   /* the next change: rc 11 */
+            /* The next change: rc 11, if this touch went down after the card was on show. */
+            muse_local_press_cancel("a touch elsewhere on the update card",
+                                    touch_real() ? muse_input_touch_press_seq() : muse_input_touch_now());
         }
         lv_indev_stop_processing(indev);   /* not to the control under the finger */
         lv_indev_wait_release(indev);      /* ...nor the rest of this touch (its CLICKED) */
@@ -2673,7 +3567,6 @@ static void on_any_press(lv_event_t *e)
 #endif
     (void)e;
     /* The pairing prompt: a tap anywhere but its Confirm does nothing (the back gesture or the phone dismisses it). */
-    swipe_down();
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     if (s_indev) {
         lv_indev_get_point(s_indev, &s_swipe_start_pt);
@@ -2712,11 +3605,6 @@ static void wg1200_swipe_release(void)
 }
 #endif
 
-/* The rim hints' glyph size: the standard icon set's masks generated at 32 px
- * (muse_icons_gen.h), in a 36 px black box as the old symbol labels had. */
-#define RIM_ICON_PX 32
-#define RIM_ICON_BOX 36
-
 /* A standard icon beside a physical key, in the key's color. */
 static lv_obj_t *make_control_icon(lv_obj_t *scr, const muse_button_hint_t *pos, muse_icon_t glyph, uint32_t color)
 {
@@ -2744,9 +3632,13 @@ static void update_control_hints(muse_mode_t mode)
     /* Don't obscure settings rows/keyboards with floating physical icons. */
     bool settings = s_tv && lv_tileview_get_tile_active(s_tv) != s_face;   /* Settings or Status */
     settings = settings || muse_passcode_ui_locked_face() || muse_passcode_ui_covering();   /* locked: no key hints */
-    lv_obj_set_flag(s_ptt_hint, LV_OBJ_FLAG_HIDDEN, settings);
-    lv_obj_set_flag(s_spk_hint, LV_OBJ_FLAG_HIDDEN, settings);
-    lv_obj_set_flag(s_pwr_hint, LV_OBJ_FLAG_HIDDEN, settings);
+    lv_obj_t *const icons[3] = { s_ptt_hint, s_spk_hint, s_pwr_hint };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_set_flag(icons[i], LV_OBJ_FLAG_HIDDEN, settings || rim_under_reply(i));
+    }
+#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
+    show_call_hints();
+#endif
     static int last_mode = -1;
     if ((int)mode != last_mode) {
         /* Each rim icon in its key's color: yellow talks and blue is the speaker, or
@@ -2804,6 +3696,10 @@ static void build_volume_hint(void)
     lv_obj_add_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN);
 }
 
+#if CONFIG_MUSE_WIFI_PORTAL
+static void on_settings_prompt_frame(lv_event_t *e);   /* a Settings page's prompt: below */
+#endif
+
 static void build_overlays(void)
 {
     lv_obj_t *scr = lv_screen_active();
@@ -2860,20 +3756,16 @@ static void build_overlays(void)
         /* Dedicated ownership: legacy chrome/reply hides must never claim it. */
         /* The standard glyphs: mic by the talk key, the speaker by its
          * key (muted: volume_off), power by the power key. */
-        s_ptt_hint = make_control_icon(scr, &muse_board->talk_hint, MUSE_ICON_MIC, 0xffd060);
-        s_spk_hint = make_control_icon(scr, &muse_board->speaker_hint, MUSE_ICON_VOLUME_UP, 0x80bfff);
-        s_pwr_hint = make_control_icon(scr, &muse_board->power_hint, MUSE_ICON_POWER, 0xff8080);
+        s_ptt_hint = make_control_icon(scr, &s_rim[0], MUSE_ICON_MIC, 0xffd060);
+        s_spk_hint = make_control_icon(scr, &s_rim[1], MUSE_ICON_VOLUME_UP, 0x80bfff);
+        s_pwr_hint = make_control_icon(scr, &s_rim[2], MUSE_ICON_POWER, 0xff8080);
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
         /* During a push-to-talk call: what yellow does now, and that blue
-         * hangs up. Under each rim icon, pushed out towards the rim, clear of
-         * the avatar and its sparkles (CALL_HINT_OUT). */
-        const muse_button_hint_t *t = &muse_board->talk_hint, *k = &muse_board->speaker_hint;
+         * hangs up, each beside its rim icon (place_call_hint). */
         s_talk_hint_lbl = make_label(scr, &lv_font_montserrat_14, 0xffdc55);
         s_end_hint_lbl = make_label(scr, &lv_font_montserrat_14, 0x70baff);
         lv_obj_set_style_text_align(s_talk_hint_lbl, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_align(s_end_hint_lbl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(s_talk_hint_lbl, t->align, t->x + (t->x < 0 ? -CALL_HINT_OUT : CALL_HINT_OUT), t->y + 36);
-        lv_obj_align(s_end_hint_lbl, k->align, k->x + (k->x < 0 ? -CALL_HINT_OUT : CALL_HINT_OUT), k->y + 36);
         lv_label_set_text(s_end_hint_lbl, "End call");
         lv_obj_add_flag(s_talk_hint_lbl, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_end_hint_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -2920,7 +3812,7 @@ static void build_overlays(void)
     lv_label_set_text(s_notify_footer, "Tap to dismiss");
 #endif
 
-#if CONFIG_MUSE_HATCH
+#if CONFIG_MUSE_VOICE_SESSION
     /* Answers go out through the voice task, which display-only boards don't run. */
     if (muse_board->touch && (muse_board->audio_init || muse_board->mic_init))
         muse_options_ui_start(s_w, s_h, muse_board->round, caption_font());
@@ -3006,6 +3898,14 @@ static void build_overlays(void)
      * the panel, over everything LVGL draws (on_flush_start). */
     lv_display_add_event_cb(lv_display_get_default(), on_flush_start, LV_EVENT_FLUSH_START, NULL);
     s_mic_ring_ready = true;
+    lv_display_add_event_cb(lv_display_get_default(), on_prompt_frame, LV_EVENT_RENDER_READY, NULL);
+    lv_display_add_event_cb(lv_display_get_default(), on_prompt_frame, LV_EVENT_REFR_READY, NULL);
+    lv_display_add_event_cb(lv_display_get_default(), on_prompt_frame, LV_EVENT_FLUSH_WAIT_FINISH, NULL);
+#if CONFIG_MUSE_WIFI_PORTAL
+    lv_display_add_event_cb(lv_display_get_default(), on_settings_prompt_frame, LV_EVENT_RENDER_READY, NULL);
+    lv_display_add_event_cb(lv_display_get_default(), on_settings_prompt_frame, LV_EVENT_REFR_READY, NULL);
+    lv_display_add_event_cb(lv_display_get_default(), on_settings_prompt_frame, LV_EVENT_FLUSH_WAIT_FINISH, NULL);
+#endif
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     muse_subs_ui_init();   /* Live call subtitles: their band, below the ring */
 #endif
@@ -3072,8 +3972,9 @@ static bool update_sleep(void)
         }
         lv_obj_set_style_bg_opa(s_cover, LV_OPA_COVER, 0);
         lv_obj_remove_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
+        drop_held_touch();   /* nor does one held while it goes dark */
         s_dark = true;
-        muse_link_prompt_hidden();   /* a setup prompt on a dark screen isn't on show: it arms again once lit */
+        prompt_hidden();   /* a setup prompt on a dark screen isn't on show: it arms again once lit */
     } else if (!asleep && s_dark) {
         s_dark = false;
         if (s_home) {
@@ -3201,16 +4102,17 @@ static void update_chrome(float now)
     if (strcmp(wifi, lv_label_get_text(s_wifi_icon)) != 0) {
         lv_label_set_text(s_wifi_icon, wifi);
     }
-    if (s_mute_icon) {   /* speaker_volume 0, for as long as it lasts (the home has its own row) */
-        const char *mute = muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()) ? LV_SYMBOL_MUTE : "";
+    if (s_mute_icon) {   /* speaker_volume 0, or Muse's sound playing, for as long as it lasts (the home has its own row) */
+        bool muted = muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume());
+        const char *mute = muted ? LV_SYMBOL_MUTE : muse_voice_sound_playing() ? LV_SYMBOL_VOLUME_MAX : "";
         if (strcmp(mute, lv_label_get_text(s_mute_icon)) != 0) {
             lv_label_set_text(s_mute_icon, mute);
-            ESP_LOGI(TAG, "top row: muted icon %s", mute[0] ? "on" : "off");
+            ESP_LOGI(TAG, "top row: %s icon %s", muted || !mute[0] ? "muted" : "sound", mute[0] ? "on" : "off");
         }
     }
     s_idle_name = idle_name(w.state);
-    muse_hatch_status_t h;
-    muse_hatch_status(&h);
+    muse_chat_status_t h;
+    muse_chat_status(&h);
 #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
     /*
      * On Wi-Fi, Ready also needs Muse: a VM the gateway can't reach (a 502
@@ -3219,9 +4121,9 @@ static void update_chrome(float now)
      */
     static bool s_vm_unreachable;
     if (w.state == MUSE_WIFI_CONNECTED) {
-        if (h.state == MUSE_HATCH_UNREACHABLE) {
+        if (h.state == MUSE_CHAT_UNREACHABLE) {
             s_vm_unreachable = true;
-        } else if (h.state != MUSE_HATCH_TESTING) {
+        } else if (h.state != MUSE_CHAT_TESTING) {
             s_vm_unreachable = false;
         }
         if (s_vm_unreachable) s_idle_name = "Can't reach Muse";
@@ -3274,7 +4176,7 @@ static void update_chrome(float now)
 
     /* Paired, the name has done its job (picking this one out in the Muse
      * app) and the speaker button has replies to mute. */
-    bool paired = h.state != MUSE_HATCH_NOT_SET;
+    bool paired = h.state != MUSE_CHAT_NOT_SET;
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
     /* A BLE-only gadget never pairs with Muse itself: a client's session stands in. */
     paired = link >= MG_LINK_SESSION;
@@ -3293,7 +4195,8 @@ static void update_chrome(float now)
 #if LV_USE_SNAPSHOT
     if (!paired && s_bench_demo) shown = "MuseGadget-DEMO";
 #endif
-    if (name_cw > 0 && (int)strlen(shown) * name_cw > (muse_board->rim_controls ? 280 : s_w)) {
+    int name_w = muse_board->rim_controls ? lv_obj_get_style_width(s_name_lbl, 0) : s_w;
+    if (name_cw > 0 && (int)strlen(shown) * name_cw > name_w) {
         const char *tail = strrchr(shown, '-');
         if (tail && tail[1]) {
             shown = tail + 1;
@@ -3457,12 +4360,35 @@ static void update_chrome(float now)
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     covered |= muse_subs_band_drawn();
 #endif
-    atomic_store(&s_ask_shown, ask && !covered && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN));
     if (confirm && !upd && !let_go && !covered && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) {
-        muse_link_prompt_shown();   /* the setup prompt is on show: it arms (a press from now on may confirm it) */
+        /* The setup prompt is up and uncovered: it arms once a frame that shows it is on the panel
+         * (on_prompt_frame; a press from then on may confirm it). */
+        if (!muse_link_prompt_current() && s_prompt_frame == PROMPT_FRAME_NONE) {
+            prompt_frame_ask(PROMPT_SETUP);
+        }
     } else if (muse_link_state() == MUSE_LINK_CONFIRM) {
-        muse_link_prompt_hidden();  /* up but replaced or covered (the passkey, an update, the video): disarmed */
+        prompt_hidden();   /* up but replaced or covered (the passkey, an update, the video): disarmed */
+    } else if (s_prompt_kind == PROMPT_SETUP) {
+        s_prompt_frame = PROMPT_FRAME_NONE;
     }
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (ask && !covered && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) {
+        /* The update card asks and is uncovered: it arms the same way, for the prompt asking now (a new one, though
+         * the card never left the screen, arms anew), and its presses count from then (muse_local_press_shown). */
+        uint32_t gen = muse_local_press_prompt_gen();
+        bool asked = s_prompt_frame != PROMPT_FRAME_NONE && s_prompt_kind == PROMPT_UPDATE;
+        if ((!s_ask_armed || s_ask_gen != gen) && !(asked && s_ask_gen == gen)) {
+            ask_hidden();
+            s_ask_gen = gen;
+            prompt_frame_ask(PROMPT_UPDATE);
+        }
+        atomic_store(&s_ask_shown, s_ask_armed);
+    } else {
+        ask_hidden();
+    }
+#else
+    ask_hidden();
+#endif
 
     bool speaker = muse_settings_speaker_on();   /* also set from settings, the phone and serial */
     if (s_speaker && (int)speaker != s_shown_speaker) {
@@ -3492,6 +4418,12 @@ static void update_chrome(float now)
             .paired = paired,
             .token = muse_link_token_stored(),
             .talks = mic,
+            .on_show = (!s_tv || lv_obj_get_scroll_x(s_tv) == lv_obj_get_x(s_face)) &&
+                       !muse_passcode_ui_covering() && !muse_options_ui_open() &&
+#if CONFIG_MUSE_APP_VIEW
+                       !muse_app_view_is_open() &&
+#endif
+                       !(s_image_dsc.data && !image_held_off()),
             .name = b.name,
         };
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
@@ -3608,6 +4540,11 @@ static void update_status(muse_mode_t mode, float now)
 {
     uint32_t accent = muse_pixel_accent(mode);
     const char *name = mode == MUSE_MODE_IDLE ? s_idle_name : MODE_NAMES[mode];
+#if CONFIG_MUSE_TAP_TO_INTERRUPT
+    if (muse_board->touch && speaking_hands_free() && s_canvas && !lv_obj_has_flag(s_canvas, LV_OBJ_FLAG_HIDDEN)) {
+        name = s_interrupt_sent ? "Interrupting..." : "Tap to interrupt";
+    }
+#endif
     if (mode == MUSE_MODE_THINKING && muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING) {
         name = "Working";   /* sentence case, as MODE_NAMES */
         uint32_t working = muse_pixel_working_accent();
@@ -3620,18 +4557,18 @@ static void update_status(muse_mode_t mode, float now)
     if (s_talk_hint_lbl) {
         /* Hidden over the settings rows, as the rim icons are, and once the
          * call is ending (an empty hint). */
-        bool show = hint && hint[0] && !(s_tv && lv_tileview_get_tile_active(s_tv) == s_settings);
-        lv_obj_set_flag(s_talk_hint_lbl, LV_OBJ_FLAG_HIDDEN, !show);
-        lv_obj_set_flag(s_end_hint_lbl, LV_OBJ_FLAG_HIDDEN, !show);
-        if (show && strcmp(lv_label_get_text(s_talk_hint_lbl), hint)) {
+        s_call_hint_on = hint && hint[0] && !(s_tv && lv_tileview_get_tile_active(s_tv) == s_settings);
+        if (s_call_hint_on && strcmp(lv_label_get_text(s_talk_hint_lbl), hint)) {
             lv_label_set_text(s_talk_hint_lbl, hint);
+            s_call_hint_fits[0] = false;   /* placed again for its new lines (show_call_hints) */
         }
+        show_call_hints();
     }
 #endif
     /* Muse's own status in place of Ready while no turn (or call) runs, so a
      * request from the phone or a scheduled task shows here too: the
      * server's label when it sent one, in the owner's language. */
-    muse_state_presence(&s_presence, s_presence_text, sizeof(s_presence_text), &s_presence_version);
+    bool presence_changed = muse_state_presence(&s_presence, s_presence_text, sizeof(s_presence_text), &s_presence_version);
     muse_presence_t presence = mode == MUSE_MODE_IDLE && name == MODE_NAMES[MUSE_MODE_IDLE]
                                    ? s_presence : MUSE_PRESENCE_UNKNOWN;
     if (presence == MUSE_PRESENCE_BUSY) {
@@ -3645,7 +4582,7 @@ static void update_status(muse_mode_t mode, float now)
         name = "Out of credits";
         accent = COLOR_NO_CREDITS;
     }
-    bool server_text = presence > MUSE_PRESENCE_IDLE && s_presence_text[0];
+    bool server_text = presence > MUSE_PRESENCE_IDLE && presence != MUSE_PRESENCE_BUSY && s_presence_text[0];
     if (server_text) name = s_presence_text;
 
     if (name != s_shown_name || (server_text && s_presence_version != s_shown_presence_version)) {
@@ -3811,8 +4748,33 @@ static void update_status(muse_mode_t mode, float now)
         set_answer(answer);
         fresh = true;   /* the caption moves between labels */
     }
+    /* Activity is a caption below Muse, rather than a long header above it.
+     * It covers only what was on the line when it began (the stored reply
+     * caption, which returns when Muse finishes or the subscription
+     * disconnects); anything written while it shows - a board's own warning,
+     * a hint, a reply, review - takes the line at once. */
+    static bool was_activity;
+    static bool s_covering;             /* activity covers (or covered) the line this busy phase */
+    static uint32_t s_covered_writes;   /* the caption write count it covers (a repeated write is news) */
+    bool busy_line = presence == MUSE_PRESENCE_BUSY && !s_home && answer < 0 &&
+                     !muse_passcode_ui_locked_face() && !muse_state_hint_pending() &&
+                     !muse_state_caption_is_owned();
+    if (!busy_line) {
+        s_covering = false;
+    } else if (!s_covering) {
+        s_covering = true;
+        s_covered_writes = muse_state_caption_writes();
+    }
+    bool activity = busy_line && (!caption[0] || muse_state_caption_writes() == s_covered_writes);
+    if (activity) shown = s_presence_text[0] ? s_presence_text : muse_lang_status("Working");
+    if (activity != was_activity || (activity && presence_changed)) fresh = true;
+    was_activity = activity;
+    if (shown == caption && caption[0] && !muse_options_ui_open() && !muse_passcode_ui_covering()) {
+        muse_state_caption_shown();   /* the line is the caption's (on either label): a pending hint's stay runs */
+    }
     if (fresh) {
         lv_obj_t *lbl = answer >= 0 ? s_reply_lbl : s_caption_lbl;
+        muse_theme_set_style_text_color(lbl, lv_color_hex(activity ? accent : COLOR_CAPTION), 0);
         if (answer >= 0) lv_obj_set_style_text_font(lbl, s_answers[answer].font, 0);
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT
         if (s_long) {
@@ -3829,6 +4791,9 @@ static void update_status(muse_mode_t mode, float now)
         }
         if (answer >= 0 && muse_voice_in_call()) {
             shown = live_caption_tail(shown, &s_answers[answer], lv_obj_get_style_text_font(lbl, 0));
+        } else if (s_reply_lbl && shown == caption && muse_voice_in_call()) {
+            /* The reply's page under Muse once it stops speaking: its last words, not its first. */
+            shown = caption_label_tail(shown);
         }
         lv_label_set_text(lbl, shown);
         if (answer == ANSWER_READ) {
@@ -3837,11 +4802,23 @@ static void update_status(muse_mode_t mode, float now)
             const lv_font_t *font = lv_obj_get_style_text_font(lbl, 0);
             lv_text_get_size(&size, shown, font, 0, CAPTION_LINE_SPACE,
                              l->w / l->scale, LV_TEXT_FLAG_NONE);
-            int height = size.y < l->h / l->scale ? size.y : l->h / l->scale;
+            /* +2: the CJK fallback's glyphs (Noto, line_height 31) hang
+             * below the primary font's 16 px line box, so a label exactly
+             * size.y tall clips the last line's bottom row. The pad is
+             * unscaled (4 px on screen at scale 2) and costs no line. */
+            int height = size.y + 2 < l->h / l->scale + 2 ? size.y + 2 : l->h / l->scale + 2;
             if (height < 1) height = 1;
             lv_obj_set_height(lbl, height);
             lv_obj_set_style_transform_pivot_y(lbl, height / 2, 0);
-            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2);
+            /* In a call the subtitle is a rolling tail: anchor it just
+             * under the small avatar and let lines fill downward, instead
+             * of centring a short line low in the read box (and shifting
+             * the block up as lines are added). The text scales about its
+             * pivot, height / 2, so its top is that times the scale above
+             * the centre, whether the height is odd or even. */
+            int cy = muse_voice_in_call() ? s_read_top + l->scale * (height / 2)
+                                          : l->top + l->h / 2;
+            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, cy);
         }
 #if CONFIG_MUSE_SMALL_FULL_REPLY
         if (s_full_reply) {
@@ -3911,6 +4888,77 @@ bool muse_ui_card_shown(void)
 {
     return atomic_load(&s_card_shown);
 }
+
+#if CONFIG_MUSE_WIFI_PORTAL
+bool muse_ui_touch_confirms(uint32_t *up_seq)
+{
+    /* As on_pair_ok's touch-down: a finger's counts from where it was last read lifted, a bench press (only where
+     * injected touches confirm) from the showing now once the touch has been read under it. */
+    *up_seq = touch_real() ? muse_input_touch_press_seq() : muse_input_touch_now();
+    return touch_confirms();
+}
+
+bool muse_ui_settings_prompt_covered(void)
+{
+    /* As the setup prompt's (update_chrome): the screen dark, the video view, a subtitle band, or a card over it. */
+    bool covered = muse_state_asleep() || atomic_load(&s_card_shown);
+#if CONFIG_MUSE_VIDEO
+    covered |= muse_video_is_open();
+#endif
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    covered |= muse_subs_band_drawn();
+#endif
+    return covered;
+}
+
+/* A Settings page's prompt (muse_ui_settings_prompt_ask): the setup prompt's frame rule (on_prompt_frame), on a frame
+ * of the whole screen, kept apart here after the last assert so builds without it compile this file as before. */
+static prompt_frame_t s_settings_frame;
+static uint32_t s_settings_faults, s_settings_scans;
+static void (*s_settings_shown)(uint32_t seq);
+
+void muse_ui_settings_prompt_ask(void (*shown)(uint32_t seq))
+{
+    s_settings_shown = shown;
+    s_settings_frame = shown ? PROMPT_FRAME_ASKED : PROMPT_FRAME_NONE;
+    s_settings_faults = muse_display_faults();
+    if (shown) {
+        lv_obj_invalidate(lv_screen_active());   /* a frame with the prompt in it */
+    }
+}
+
+static void on_settings_prompt_frame(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_RENDER_READY && s_settings_frame == PROMPT_FRAME_ASKED) {
+        s_settings_frame = PROMPT_FRAME_SENT;
+        (void)muse_display_scans(&s_settings_scans);
+    } else if (code == LV_EVENT_REFR_READY && s_settings_frame == PROMPT_FRAME_SENT) {
+        s_settings_frame = PROMPT_FRAME_SENDING_NEXT;
+        lv_obj_invalidate(lv_screen_active());   /* the next refresh, which draws only once the panel has the last */
+    } else if (code == LV_EVENT_FLUSH_WAIT_FINISH && s_settings_frame == PROMPT_FRAME_SENDING_NEXT) {
+        s_settings_frame = PROMPT_FRAME_ON_PANEL;
+    } else if (code == LV_EVENT_REFR_READY && s_settings_frame == PROMPT_FRAME_ON_PANEL) {
+        if (muse_display_faults() != s_settings_faults) {
+            muse_ui_settings_prompt_ask(s_settings_shown);   /* a transfer was given up: maybe not on the panel */
+            return;
+        }
+        uint32_t scans;
+        if (muse_display_scans(&scans) && scans - s_settings_scans < 2) {
+            lv_obj_invalidate(lv_screen_active());   /* a scanned frame buffer: not yet a whole scan since */
+            return;
+        }
+        void (*shown)(uint32_t) = s_settings_shown;
+        s_settings_frame = PROMPT_FRAME_NONE;
+        s_settings_shown = NULL;
+        if (shown && !muse_ui_settings_prompt_covered()) {
+            /* On the panel: a showing counted with the setup prompt's, the keys and the touch read under it (that
+             * prompt, if one waits under a card, keeps its own arming). */
+            shown(muse_link_showing_add());
+        }
+    }
+}
+#endif
 
 #if LV_USE_SNAPSHOT
 static volatile int s_bench_page = -1;
@@ -4044,17 +5092,24 @@ static void volume_watch(void)
     }
     if (muse_board->audio_init) {
         int v = muse_settings_speaker_on() ? muse_settings_volume() : 0;
+        char caption[96];
         if (v) {
-            muse_state_set_caption("%s: %d%%", by, v);
+            snprintf(caption, sizeof(caption), muse_lang_message("%s: %d%%"), by, v);
         } else {
-            muse_state_set_caption("%s: muted", by);
+            snprintf(caption, sizeof(caption), muse_lang_message("%s: muted"), by);
         }
+        /* A local notification takes the caption briefly, then research can resume. */
+        muse_state_set_hint(caption);
         ESP_LOGI(TAG, "volume %d%% (%s): on the caption line", v, by);
     }
 }
 
 static void frame_tick_body(void)
 {
+#if CONFIG_MUSE_TAP_TO_INTERRUPT
+    /* Even when the face is off screen, retire the previous reply's tap. */
+    if (!speaking_hands_free()) s_interrupt_armed = s_interrupt_sent = false;
+#endif
 #if CONFIG_MUSE_PIXEL_AVATAR
     muse_pixel_avatar_poll(); /* bounded retry; independent of cloud success */
 #endif
@@ -4116,7 +5171,7 @@ static void frame_tick_body(void)
     passcode_rules_tick();
     update_card_wake();
     if (update_sleep()) {
-        atomic_store(&s_ask_shown, false);   /* dark: the update card isn't on show, and its presses don't count */
+        ask_hidden();   /* dark: the update card isn't on show, and its presses don't count */
         return;
     }
 #if CONFIG_MUSE_REPLY_NOTIFY
@@ -4136,8 +5191,8 @@ static void frame_tick_body(void)
 #if CONFIG_MUSE_VIDEO
     if (muse_video_tick()) {
         muse_menu_close();
-        atomic_store(&s_ask_shown, false);   /* the update card under it isn't on show: its presses don't count */
-        muse_link_prompt_hidden();   /* nor is a setup prompt: disarmed, it arms again once back on show */
+        ask_hidden();   /* the update card under it isn't on show: its presses don't count */
+        prompt_hidden();   /* nor is a setup prompt: disarmed, it arms again once back on show */
         return;   /* video covers everything */
     }
 #endif
@@ -4149,8 +5204,8 @@ static void frame_tick_body(void)
     }
 #endif
     update_chrome(now);
+    sync_card();   /* a keypad opened since: a touch held from before it presses nothing on it */
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
-    sync_card();   /* a keypad opened since */
     muse_call_tick();
     muse_subs_tick();   /* a Live call's subtitles without video */
 #endif
@@ -4191,21 +5246,45 @@ static void frame_tick_body(void)
         .working = muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING ? 1.0f : 0,
     };
     bool render_builtin = true;
+#if MUSE_RING_BACKDROP
+    bool behind = false;
+#endif
 #if CONFIG_MUSE_PIXEL_AVATAR
     bool pixel_drawn=false;
     const muse_pixel_avatar_t *pixel=muse_pixel_avatar_acquire();
     if(pixel) {
+        uint32_t pixel_now=(uint32_t)(esp_timer_get_time()/1000);
+        uint32_t happy_seq=muse_state_happy_seq();
+        if(happy_seq!=s_pixel_happy_seq || pose.happy>s_pixel_last_happy+0.1f) {
+            s_pixel_happy_seq=happy_seq;s_pixel_reaction_start_ms=pixel_now;
+        }
+        s_pixel_last_happy=pose.happy;
+        if(s_pixel_mode_plus1!=(uint8_t)pose.mode+1) {s_pixel_mode_plus1=(uint8_t)pose.mode+1;s_pixel_mode_since_ms=pixel_now;}
+        uint32_t mode_ms=(uint32_t)(pose.mode_t<0?0:(uint64_t)(pose.mode_t*1000.0f));
+        if(mode_ms>pixel_now-s_pixel_mode_since_ms)mode_ms=pixel_now-s_pixel_mode_since_ms;
         muse_pixel_pose_t p={
-            .time_ms=(uint32_t)(esp_timer_get_time()/1000),
+            .time_ms=pixel_now,
             .happy=(uint16_t)(pose.happy<0?0:pose.happy>1?1000:pose.happy*1000),
             .level=(uint16_t)(pose.level<0?0:pose.level>1?1000:pose.level*1000),
             .mode=(uint8_t)pose.mode,
             .working=pose.working>0,
             .reply_has_audio=muse_voice_in_call(),
+            .tap=pose.happy>0.01f && pixel_now-s_pixel_reaction_start_ms<850,
+            .mode_ms=mode_ms,   /* a clip that resumes after a gap (speaking) starts again, not at its end */
+            .reaction_ms=pixel_now-s_pixel_reaction_start_ms,
+            .reaction_seq=happy_seq,
         };
+        bool animation_changed=false;
+        if(pixel->pack.format==2) {
+            if(!s_pixel_visible)s_pixel_playback.initialized=false;
+            animation_changed=muse_pixel_playback_update(&pixel->pack,pixel->revision,&p,pixel_now,&s_pixel_playback);
+            p.action=s_pixel_playback.action;p.frame=s_pixel_playback.frame;
+        } else {
+            s_pixel_playback.initialized=false;
+        }
         muse_pixel_geometry_t g;
         if(muse_pixel_geometry(&pixel->pack,s_muse_src.header.w,&p,&g)) {
-            if(!s_pixel_visible || pixel->revision!=s_pixel_revision ||
+            if(animation_changed || !s_pixel_visible || pixel->revision!=s_pixel_revision ||
                g.width!=s_pixel_geometry.width || g.height!=s_pixel_geometry.height ||
                g.left!=s_pixel_geometry.left || g.top!=s_pixel_geometry.top ||
                g.tint!=s_pixel_geometry.tint || g.tint_amount!=s_pixel_geometry.tint_amount) {
@@ -4216,7 +5295,7 @@ static void frame_tick_body(void)
         }
         muse_pixel_avatar_release(pixel);
     } else if(s_pixel_visible) {
-        s_pixel_visible=false;s_cells_valid=false;lv_obj_invalidate(s_canvas);
+        s_pixel_visible=false;s_pixel_playback.initialized=false;s_cells_valid=false;lv_obj_invalidate(s_canvas);
 #if CONFIG_MUSE_AVATAR_SYNC
         s_avatar_visible=false;
 #endif
@@ -4226,11 +5305,8 @@ static void frame_tick_body(void)
 #if CONFIG_MUSE_AVATAR_SYNC
 #if CONFIG_MUSE_AVATAR_ANIMATIONS
     muse_avatar_motion_tick(&pose);
-    const muse_avatar_image_t *personal = muse_avatar_motion_acquire();
-    if (!personal) personal = muse_avatar_acquire();
-#else
-    const muse_avatar_image_t *personal = muse_avatar_acquire();
 #endif
+    const muse_avatar_image_t *personal = display_personal_avatar();
     if (personal) {
 #if CONFIG_MUSE_AVATAR_ANIMATIONS
         /* End the procedural speaking state when personal idle resumes, so
@@ -4261,6 +5337,9 @@ static void frame_tick_body(void)
             s_avatar_revision = personal->revision;
             lv_obj_invalidate(s_canvas);
         }
+#if MUSE_RING_BACKDROP
+        behind = ring_behind_avatar(personal);
+#endif
         s_avatar_visible = true;
         render_builtin = false;
         muse_avatar_release(personal);
@@ -4271,6 +5350,12 @@ static void frame_tick_body(void)
     }
 #endif
 #if CONFIG_MUSE_PIXEL_AVATAR
+    }
+#endif
+#if MUSE_RING_BACKDROP
+    if (s_ring && behind != (lv_obj_get_index(s_ring) < lv_obj_get_index(s_canvas))) {
+        /* Swap only these two siblings. Controls stay above both. */
+        lv_obj_swap(s_ring, s_canvas);
     }
 #endif
     if (render_builtin && (!muse_board->epaper || mode != s_last_epaper_pose)) {
@@ -4298,9 +5383,139 @@ static void mode_watch(lv_timer_t *timer)
     turn_dot_sync();   /* within a refresh of the change, like the ring */
 }
 
+#if CONFIG_MUSE_SCREEN_ROTATION
+/* Hints point at real buttons. Map their native centres back to UI space
+ * instead of moving the microphone to the power button on inversion. */
+static void orient_hint(lv_obj_t *icon, const muse_button_hint_t *hint, unsigned turn)
+{
+    if (!icon) return;
+    if (hint->align == LV_ALIGN_RIGHT_MID) {
+        lv_obj_align(icon, turn == 2 ? LV_ALIGN_LEFT_MID : LV_ALIGN_RIGHT_MID,
+                     turn == 2 ? -hint->x : hint->x, turn == 2 ? -hint->y : hint->y);
+    } else {
+        muse_xy_t p = muse_inverse_vector(hint->x, hint->y, turn);
+        lv_obj_align(icon, LV_ALIGN_CENTER, p.x, p.y);
+    }
+}
+
+/* How wide a line across rows y1-y2 of the face, centred, can be, up to w, RIM_CLEAR from the button hints on those
+ * rows (rim_line_w's rule). */
+static int hint_line_w(int w, int y1, int y2)
+{
+    lv_obj_t *const hints[] = { s_mic_icon, s_aux_icon };
+    for (size_t i = 0; i < 2; i++) {
+        if (!hints[i]) {
+            continue;
+        }
+        lv_area_t a = tile_coords(hints[i]);
+        if (a.y1 > y2 || a.y2 < y1) {
+            continue;
+        }
+        int half = a.x1 >= s_w / 2 ? a.x1 - RIM_CLEAR - s_w / 2 : s_w / 2 - 1 - RIM_CLEAR - a.x2;
+        w = 2 * half < w ? 2 * half : w;
+    }
+    return w > 0 ? w : 0;
+}
+
+/* The speaker centred at (x, y) from the screen's centre keeps the reach of a touch on it (build_speaker) RIM_CLEAR
+ * px from both button hints. */
+static bool speaker_clear(int x, int y)
+{
+    const int r = SPEAKER_PX / 2 + SPEAKER_TOUCH_PX;
+    const lv_area_t reach = { s_w / 2 + x - r, s_h / 2 + y - r, s_w / 2 + x + r - 1, s_h / 2 + y + r - 1 };
+    lv_obj_t *const hints[] = { s_mic_icon, s_aux_icon };
+    for (size_t i = 0; i < 2; i++) {
+        if (hints[i]) {
+            lv_area_t a = tile_coords(hints[i]);
+            if (areas_near(&a, &reach, RIM_CLEAR)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* The speaker with the hints turned: in its own place, upper left, while that keeps clear of both; else mirrored
+ * (the hints on the left); else, on a round face, lower down the ring's left edge until it is (the hints along the
+ * top). A read page starts below it. */
+static void orient_speaker(void)
+{
+    int x = s_spk_x, y = s_spk_y;
+    if (!speaker_clear(x, y)) {
+        if (speaker_clear(-x, y)) {
+            x = -x;
+        } else if (muse_board->round) {
+            const int d = s_ring_in - (SPEAKER_PX + SPEAKER_GROW_PX) / 2 - 4;   /* as build_answer: inside the ring */
+            while (y < 0 && !speaker_clear(x, y)) {
+                y += 4;
+                x = -(int)sqrtf((float)(d * d - y * y));
+            }
+        }
+    }
+    lv_obj_align(s_speaker, LV_ALIGN_CENTER, x, y);
+    int top = read_top_under(y);
+    if (top != s_read_top) {
+        s_read_top = top;
+        layout_read(s_read_size);
+        if (s_page_for == ANSWER_READ) {
+            s_page_for = -1;   /* its pages wrap again for the new page */
+        }
+    }
+}
+
+/* The picture holds still: the screen dark, a reply up or Muse busy, a call (a realtime voice call or a Live call),
+ * a finger down, and anything showing or about to show that takes a tap or a code: the pairing confirm, the update
+ * prompt, a card (s_pair) or the passcode keypad (sync_card's), and Wi-Fi setup from a phone. Their presses count
+ * on the frame on the panel; a turn would move every control under a finger already on its way. */
+static bool orient_held(void)
+{
+    bool held = s_dark || muse_state_asleep() || s_answer >= 0 || muse_voice_in_call() ||
+                muse_state_mode(NULL) != MUSE_MODE_IDLE ||
+                (s_indev && lv_indev_get_state(s_indev) == LV_INDEV_STATE_PRESSED) || s_volume_swiping ||
+                s_touch_talk_down || muse_link_state() == MUSE_LINK_CONFIRM ||
+                (s_pair && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) || muse_passcode_ui_covering();
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+    held = held || muse_local_press_prompting();   /* an update asks: its card comes next */
+#endif
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    held = held || muse_call_active();
+#endif
+#if CONFIG_MUSE_WIFI_PORTAL
+    held = held || muse_portal_active();
+#endif
+    return held;
+}
+
+static void orient_screen(void)
+{
+    int next = muse_target_turn(muse_motion_edge(), muse_settings_upright(),
+                                muse_settings_orientation(), muse_board->round);
+    if (next < 0 || (unsigned)next == muse_display_turn() || orient_held()) return;
+    muse_display_set_turn(next);
+    orient_hint(s_mic_icon, &muse_board->talk_hint, next);
+    orient_hint(s_aux_icon, &muse_board->aux_hint, next);
+    lv_obj_update_layout(lv_screen_active());
+    if (s_speaker) {
+        orient_speaker();
+    }
+    if (s_caption_lbl && !s_small && !s_home) {
+        /* The caption's two lines (build_face) clear of a hint turned onto its rows. */
+        lv_area_t c = tile_coords(s_caption_lbl);
+        lv_obj_set_width(s_caption_lbl, hint_line_w(CAPTION_W, c.y1, c.y2));
+    }
+    lv_obj_update_layout(lv_screen_active());
+    hide_hints_under_replies();
+    lv_obj_invalidate(lv_screen_active());
+    lv_obj_invalidate(lv_layer_top());
+}
+#endif
+
 static void frame_tick(lv_timer_t *timer)
 {
     (void)timer;
+#if CONFIG_MUSE_SCREEN_ROTATION
+    orient_screen();
+#endif
 #if CONFIG_MUSE_PERF
     int64_t t0 = esp_timer_get_time();
     frame_tick_body();
@@ -4312,9 +5527,28 @@ static void frame_tick(lv_timer_t *timer)
 #endif
 }
 
+/* Every picture here is pixels this firmware decoded (the face, display.draw_file and draw_url, the camera, an
+ * app's images and canvases), never a file for LVGL. LVGL's own PNG and JPEG decoders (LV_USE_LODEPNG, which the
+ * apps overlay turns on for decode_png in muse_apps_ui.c, and LV_USE_TJPGD) take any image whose data starts with
+ * a PNG or JPEG signature for a file, whatever its colour format says, and decode those bytes unchecked: a picture
+ * whose first pixels spell one would be decoded as a file. Taken out once LVGL is up, before anything is drawn. */
+static void lvgl_file_decoders_out(void)
+{
+    lv_image_decoder_t *d = lv_image_decoder_get_next(NULL);
+    while (d) {
+        lv_image_decoder_t *next = lv_image_decoder_get_next(d);
+        if (d->name && (!strcmp(d->name, "LODEPNG") || !strcmp(d->name, "TJPGD"))) {
+            ESP_LOGI(TAG, "LVGL's %s decoder is off: pictures are pixels, never files", d->name);
+            lv_image_decoder_delete(d);
+        }
+        d = next;
+    }
+}
+
 esp_err_t muse_ui_start(void)
 {
-    muse_link_set_prompt_ui();   /* the pairing card draws Link's prompt: each one arms at its first showing */
+    muse_link_set_prompt_ui();   /* the pairing card draws Link's prompt: each one arms once a frame shows it */
+    muse_input_set_arm_touch_read(arm_touch_read);
     s_w = muse_board->width;
     s_h = muse_board->height;
     /* The full layout assumes room for the 466 px board's header and bottom
@@ -4337,6 +5571,9 @@ esp_err_t muse_ui_start(void)
     }
     if (s_canvas_px > s_w) {
         s_canvas_px = s_w / MUSE_PX_W * MUSE_PX_W;
+    }
+    if (s_canvas_px > MUSE_PIXEL_MAX_PX) {
+        s_canvas_px = MUSE_PIXEL_MAX_PX;   /* the largest the renderer draws (muse_pixel.h) */
     }
     s_dy = (s_h - 466) / 2;
     if (!s_small && muse_board->round && s_dy < 0) {
@@ -4374,6 +5611,12 @@ esp_err_t muse_ui_start(void)
 
     s_image_mutex = xSemaphoreCreateMutex();
     muse_board->display_lock(-1);
+    lvgl_file_decoders_out();
+    /* Under the lock: LVGL's task already reads touch. */
+    if (muse_board->set_rotation && muse_board->set_rotation(muse_settings_rotation())) {
+        s_rotation = muse_settings_rotation();
+    }
+    place_rim_hints();
     /* Until someone picks a Text size, replies keep the size they had before
      * there was one: Montserrat 14 on a small screen's full-screen page,
      * unscii-16 (doubled from 400 px) on a bigger screen's. Brazilian
@@ -4391,6 +5634,12 @@ esp_err_t muse_ui_start(void)
     muse_theme_lvgl_init();
     muse_pixel_set_background(muse_theme_background());
     build_screen();
+#if CONFIG_MUSE_REALTIME_VOICE
+    /* A call's reply comes in pages. With a reply box (full-size screens) each label a call's caption shows on
+     * keeps its latest words (live_caption_tail, caption_label_tail), so a page can fill the box; the small
+     * screens' band and the home's state line show a caption whole, so their pages fit them. */
+    muse_voice_call_set_page(s_reply_lbl && !s_home ? MUSE_VOICE_CALL_PAGE_MAX : MUSE_VOICE_CALL_PAGE);
+#endif
     if (s_home && s_status) {   /* the Status page is the home's */
         muse_status_build(s_status);
     }
@@ -4405,7 +5654,18 @@ esp_err_t muse_ui_start(void)
     muse_perf_start(disp, s_indev);
 #if CONFIG_MUSE_MIRROR
     lv_indev_t *mirror_pointer = muse_mirror_start(disp);
-    if (mirror_pointer) lv_indev_add_event_cb(mirror_pointer, on_any_press, LV_EVENT_PRESSED, mirror_pointer);
+    s_mirror_pointer = mirror_pointer;
+    if (mirror_pointer) {
+        /* The mirror's pointer swipes as the panel's does: the same tracker, lift and taps (a drag on the prompt is
+         * its back gesture, never a tap on Confirm). */
+        lv_indev_add_event_cb(mirror_pointer, on_any_press, LV_EVENT_PRESSED, mirror_pointer);
+        lv_indev_add_event_cb(mirror_pointer, on_any_release, LV_EVENT_RELEASED, NULL);
+        static const lv_event_code_t MIRROR_TAPS[] = { LV_EVENT_SHORT_CLICKED, LV_EVENT_CLICKED, LV_EVENT_LONG_PRESSED,
+                                                       LV_EVENT_LONG_PRESSED_REPEAT };
+        for (size_t i = 0; i < sizeof(MIRROR_TAPS) / sizeof(MIRROR_TAPS[0]); i++) {
+            lv_indev_add_event_cb(mirror_pointer, on_swipe_click, MIRROR_TAPS[i], NULL);
+        }
+    }
 #endif
     s_ready = true;
     muse_board->display_unlock();
@@ -4480,8 +5740,10 @@ bool muse_ui_text_size_applies(void)
 
 void muse_ui_preview_brightness(int pct)
 {
-    s_preview_brightness = pct;
-    apply_brightness(pct);
+    s_preview_brightness = pct < 0 ? -1 : pct;
+    if (pct >= 0) {
+        apply_brightness(pct);
+    }
 }
 
 bool muse_ui_image_size(int *w, int *h)

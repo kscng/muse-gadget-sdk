@@ -732,7 +732,10 @@ bool mg_play_audible(const mg_play_t *p)
     if (p->state != MG_PLAY_PREBUFFER && p->state != MG_PLAY_PLAYING && p->state != MG_PLAY_DRAINING) {
         return false;
     }
-    if (p->len || p->pending_us) {
+    /* Run dry (starving), the task keeps a remainder of less than one speaker chunk (concealment or silence after
+     * the reply's last samples) until the next reply, unheard, so it doesn't count (a Live call's stream would read
+     * audible for the rest of the call). */
+    if (p->len || (p->pending_us && !p->starving)) {
         return true;
     }
     return !p->flushed && p->st.frames_popped && p->st.clock_us - p->audio_clock_us < MG_PLAY_AUDIBLE_TAIL_US;
@@ -951,6 +954,22 @@ void mg_play_ramp_in(int16_t *pcm, size_t n, size_t ramp)
     for (size_t i = 0; i < ramp; i++) {
         pcm[i] = (int16_t)((int32_t)pcm[i] * (int32_t)(i + 1) / (int32_t)(ramp + 1));
     }
+}
+
+size_t mg_play_flush_fade(int16_t *fifo, size_t n)
+{
+    size_t fade = n < MG_PLAY_FLUSH_FADE ? n : MG_PLAY_FLUSH_FADE;
+    for (size_t i = 0; i < fade; i++) {
+        fifo[i] = (int16_t)((int32_t)fifo[i] * (int32_t)(fade - i) / (int32_t)(fade + 1));
+    }
+    return fade;
+}
+
+size_t mg_play_pad_chunk(int16_t *fifo, size_t n)
+{
+    size_t padded = (n + MG_PLAY_CHUNK - 1) / MG_PLAY_CHUNK * MG_PLAY_CHUNK;
+    memset(fifo + n, 0, (padded - n) * sizeof(int16_t));
+    return padded;
 }
 
 size_t mg_dec_conceal(mg_dec_t *d, int16_t *out, size_t cap, uint32_t us)
@@ -1298,6 +1317,13 @@ void mg_trim_owe(mg_trim_t *t, uint32_t gap_us)
 void mg_trim_forgive(mg_trim_t *t)
 {
     t->debt = 0;
+}
+
+void mg_trim_follow(mg_trim_t *t, uint32_t live_us, uint32_t live_allow_us, uint32_t out_us, uint32_t held_us)
+{
+    t->live_cap_us = live_us ? (int32_t)(live_us + live_allow_us - (out_us == MG_PLAY_DEPTH_UNKNOWN ? 0 : out_us)) : 0;
+    t->live_allow_us = live_us ? (int32_t)live_allow_us : 0;
+    t->repay_room = held_us >= MG_PLAY_REPAY_ROOM_US;
 }
 
 size_t mg_trim_run(mg_trim_t *t, int16_t *pcm, size_t n, size_t cap)

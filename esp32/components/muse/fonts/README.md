@@ -53,7 +53,8 @@ builds in; a board's own overlay may turn on `CONFIG_LV_FONT_MONTSERRAT_48`
 for a larger time, about 94 KB of flash (the apps overlay does).
 
 Montserrat is by Julieta Ulanovsky and the Montserrat Project Authors, under
-the SIL Open Font License, version 1.1.
+the SIL Open Font License, version 1.1. `LICENSE-montserrat.txt` is its license
+as the lvgl component ships it with that `Montserrat-Medium.ttf`.
 
 `muse_font_pt_12.c`, `_14.c`, `_16.c`, `_20.c` and `_28.c` are Montserrat
 Medium's 26 Portuguese letters (À-Ã, Ç, É, Ê, Í, Ó-Õ, Ú, Ü and their lower
@@ -63,24 +64,60 @@ in only with `CONFIG_MUSE_UI_LANG_PT_BR`. They come from the same
 `lv_font_conv --font Montserrat-Medium.ttf --size <px> --bpp 4 --format lvgl
 --lv-font-name muse_font_pt_<px> --no-compress -r
 0xC0-0xC3,0xC7,0xC9-0xCA,0xCD,0xD3-0xD5,0xDA,0xDC,0xE0-0xE3,0xE7,0xE9-0xEA,0xED,0xF3-0xF5,0xFA,0xFC`,
-with the include changed to `lvgl.h` as in the Vietnamese ones.
+with the include changed to `lvgl.h` as in the Vietnamese ones, and the
+same Montserrat notice above lv_font_conv's header.
 
 GNU Unifont is by Roman Czyborra, Paul Hardy and contributors
 (https://unifoundry.com/unifont/). Its compiled fonts are licensed under the
 SIL Open Font License, version 1.1 (https://openfontlicense.org), and under
 the GNU GPL version 2 or later with the GNU font embedding exception. This
 file and `muse_font_latin_16.c` are conversions of unaltered subsets of the
-font.
+font; each carries Unifont's copyright notice, and `LICENSE-unifont.txt` has
+the release's license terms in full.
 
 `muse_font_cjk_noto_16.c` is the anti-aliased alternative, built in instead
 with `CONFIG_MUSE_CJK_FONT_NOTO`: Noto Sans SC Medium at 16 px, 4 bpp, in the
 same cell, for CJK punctuation, kana, the 6763 hanzi of GB2312 and the
 fullwidth forms. It has no Hangul, so Korean shows as boxes with it.
-`tools/muse/gen_cjk_noto_font.sh` regenerates it.
+`tools/muse/gen_cjk_noto_font.sh` regenerates it from Noto Sans SC Medium
+2.004 at a fixed noto-cjk commit, and stops if the download's SHA-256 is not
+the one it names.
 
-Noto Sans SC is by Adobe and Google (https://github.com/notofonts/noto-cjk),
-licensed under the SIL Open Font License, version 1.1. This file is a
-conversion of an unaltered subset of the font.
+`muse_font_cjk_noto_tc_16.c` is its Traditional Chinese counterpart, built in
+instead of Unifont with `CONFIG_MUSE_CJK_FONT_NOTO_TC`: Noto Sans TC Medium at
+16 px, 4 bpp, for CJK punctuation, kana, bopomofo, the 5401 frequently used
+hanzi of Big5 (2073 of which GB2312, and so the font above, lacks) and the
+fullwidth forms, about 770 KB of flash. It has no Hangul, and most
+Simplified-only hanzi show as boxes with it.
+`tools/muse/gen_cjk_noto_tc_font.sh` regenerates it from Noto Sans TC Medium
+2.004 at the same noto-cjk commit, and stops if the download's SHA-256 is not
+the one it names.
+
+`muse_font_cjk_24.c` is the ESP-Mosaico's 24 px Korean caption font, built
+in instead of Unifont with `CONFIG_MUSE_CJK_FONT_24` (which needs
+`CONFIG_MUSE_CJK_FONT`, excludes `CONFIG_MUSE_CJK_FONT_NOTO` and is offered
+only on that board, whose layout is sized for it): Noto Sans KR Medium 2.004
+at 24 px, 2 bpp. It
+is the caption font itself rather than a fallback, so ASCII, digits and
+punctuation are 24 px too: ASCII, Latin-1 punctuation, common and CJK
+punctuation, kana, fullwidth forms, Hangul jamo, Hangul compatibility jamo
+and every assigned Hangul syllable (U+AC00 to U+D7A3). It has no CJK Unified
+Ideographs. Its glyphs are left as lv_font_conv draws them, with the line box
+set to 28 px (base line 6 px) for 24 px captions; the two vertical kana
+repeat marks U+3031 and U+3032 are left out, as their 46 px glyph boxes would
+make the line box much taller. About 1.5 MB of flash.
+`tools/muse/gen_cjk_korean_font.sh` regenerates it from the pinned Noto Sans
+KR Medium at the same noto-cjk commit, stops if the download's SHA-256 or
+lv_font_conv's line metrics change, and leaves the font as it was on failure.
+
+Noto Sans SC, Noto Sans TC and Noto Sans KR are by Adobe and Google
+(https://github.com/notofonts/noto-cjk), licensed under the SIL Open Font
+License, version 1.1. The three Noto files here are conversions of unaltered
+subsets of those fonts; they carry Adobe's copyright notice, and
+`LICENSE-noto-cjk.txt` has the license in full, as noto-cjk gives them.
+(`licenses/LICENSE-noto-sans-sc.txt`, for the OLIGHKER's
+`epd420_cjk.bin`, is Google Fonts' packaging of the same family, from another
+source font.)
 
 `muse_font_emoji_16.c` is the caption font's colour emoji, built in only with
 `CONFIG_MUSE_EMOJI`: 190 of the emoji most common in chat replies, as 16x16

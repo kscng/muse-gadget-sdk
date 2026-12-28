@@ -22,6 +22,7 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "muse_press_order.h"
 #include "sdkconfig.h"
 
 /*
@@ -41,7 +42,11 @@
 typedef enum {
     MUSE_PTT_DOWN,
     MUSE_PTT_UP,
-    MUSE_PTT_END_CALL,   /* StopWatch speaker (blue) press in a call; never a talk-button release */
+    MUSE_PTT_END_CALL,   /* in a call: the StopWatch speaker (blue) press, the Watcher's wheel click; never a talk-button
+                          * release */
+    MUSE_PTT_CALL,       /* start a hands-free call now, whatever the board's press gestures (a device's own wake
+                          * word, say): epoch muse_input_call_epoch(); ignored during a call, and without live calls.
+                          * The wake word's own (muse_input_call_wake) is synthetic, with its disable generation */
 } muse_ptt_t;
 
 typedef struct {
@@ -50,10 +55,15 @@ typedef struct {
     uint32_t epoch;   /* a dropped call edge invalidates this and all older gestures */
     uint32_t mark;    /* DOWN: its pending-call mark (muse_input_clear_call_pending), or 0 */
     int64_t at_us;    /* when the edge was seen (esp_timer): the hold threshold counts from the press */
+#if CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS
+    bool touch;   /* DOWN: from the screen or a touch pad, where a press may turn out a swipe (never a hands-free
+                   * start, muse_voice_call_handsfree()) */
+#endif
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     bool synthetic;   /* posted by the wake word glue, not a finger: an
                        * intentional hold, ended by endpointing, and a real
-                       * press during it takes over instead of retriggering */
+                       * press during it takes over instead of retriggering;
+                       * on MUSE_PTT_CALL, the call a wake asked for */
     uint32_t disables;   /* synthetic: the disable generation at the wake */
 #endif
 } muse_input_event_t;
@@ -117,6 +127,21 @@ bool muse_input_console_post(const char *line);
 /* From any task: the screen on now (and its idle timer reset), as a press
  * would, for something the user must see (a Live call's subtitles). */
 void muse_input_wake(const char *why);
+
+/* Asks for a hands-free call now (MUSE_PTT_CALL of the current epoch: a device's own wake word, say), from any task,
+ * and wakes the screen and a resting voice task for it. False, asking nothing, in a build without live calls, if the
+ * input queue had no room, or on a locked gadget (the keypad opens with "Unlock to call", as for a call press). Asked
+ * while Wi-Fi naps, the call waits up to 10 s for Muse to be in reach (esp32/AGENTS.md). */
+bool muse_input_call(void);
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+/* The wake word's ask for a call (muse_wakeword_glue.c), the same as muse_input_call() but marked as the wake's
+ * (synthetic), with the disable generation listening was on in when the wake was heard (muse_wakeword_turn_wanted):
+ * once listening is turned off since, the call is dropped wherever it waits to start (queued, kept, waiting for Wi-Fi)
+ * and hung up once it runs, as a hands-free note is. Locked, it opens the keypad and asks nothing, as
+ * muse_input_call(). */
+bool muse_input_call_wake(uint32_t disables);
+#endif
+
 /* An update over Bluetooth asks for its confirm press: wake the screen (to the keypad with "Unlock to update"
  * when locked). Any task. */
 void muse_input_update_wake(bool locked);
@@ -125,8 +150,9 @@ void muse_input_update_wake(bool locked);
 void muse_input_keep_lit(const char *why);
 /* Display > Sleep when charged at Never holding a lit screen now: on
  * USB with the battery charged, by the board's own measure
- * (muse_board_t.charged, muse_charged.h). The passcode's "screen stays on"
- * follows it. Any task. */
+ * (muse_board_t.charged, muse_charged.h); on a board with
+ * screen_on_external_power, on USB whatever the charge, and a dark screen
+ * lights. The passcode's "screen stays on" follows it. Any task. */
 bool muse_input_charged_hold(void);
 
 /* A user's touch on the panel (its touch-down; a bench press or injected
@@ -136,9 +162,27 @@ void muse_input_user_touch(void);
 
 /* LVGL microphone press/release edges; handled by the existing input task. */
 void muse_input_touch_talk(bool pressed);
-/* A board's own touch went down (a hold on the face that may talk): the pairing prompt's showing then, for the press
- * it may report later (MUSE_BTN_TALK_HELD). muse_input_touch_talk(true) notes its own. */
+/* A board's own touch went down (a hold on the face that may talk): where the newest touch-down was last seen up
+ * (muse_input_touch_press_seq), for the press it may report later (MUSE_BTN_TALK_HELD).
+ * muse_input_touch_talk(true) notes its own. */
 void muse_input_touch_down(void);
+/* Each read of the touch panel (LVGL's, the e-paper UI's touch task), with the pairing prompt's showing
+ * (muse_link_prompt_seq) read before it: a touch counts as seen up at the last read with no finger. One task at a
+ * time. */
+void muse_input_touch_sample(bool down, uint32_t seq);
+/* The showing read before the last touch read with no finger (for a board's read that reports a touch-down before
+ * muse_input_touch_sample() has it), and before the last one ahead of the newest touch-down. */
+uint32_t muse_input_touch_up_seq(void);
+uint32_t muse_input_touch_press_seq(void);
+/* muse_input_press_seen_up(): muse_press_order.h. */
+/* Once, from the UI: reads the touch (muse_input_touch_sample) as a showing arms, on the arming task, so a finger
+ * off the panel then counts as up for it (muse_input_prompt_armed). read returns false if there's no touch panel; true
+ * if there is, whether it read it now or left it to the panel's next read (a read under way, a paused panel). Only
+ * the touch waits for that read: the keys never do. */
+void muse_input_set_arm_touch_read(bool (*read)(void));
+/* For a touch press made now (a bench or mirrored one, no finger's own order): the showing now once the touch has
+ * been read under it, else 0, which no showing is, so it confirms nothing until then. */
+uint32_t muse_input_touch_now(void);
 /* No person in the loop: a test or automation image (a bench image is both) takes injected input for every human
  * gate (a setup's touch confirm, the press a client's start_mic waits for, the talk press): an automated run never
  * waits. A release image takes only the gadget's own. The one predicate: mg_ble.c defines the same expression
@@ -176,6 +220,12 @@ void muse_input_inject(unsigned events);
 
 /* Plays the goodbye animation and powers off (from the input task). */
 void muse_input_request_power_off(void);
+/* The same for a confirmed low battery (muse_battery.c): through the board's
+ * power_off_low_battery where it has one, which goes on only while the
+ * battery is still low (muse_battery_recheck). caption: the token of the
+ * shutdown warning (muse_ui_notify_low_battery_owned), cleared if it's called off
+ * while still on show; 0: none. */
+void muse_input_request_low_battery_off(uint32_t caption);
 
 /* Ends any live call, says so on screen and restarts the chip (from the input task). */
 void muse_input_request_restart(void);

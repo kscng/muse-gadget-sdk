@@ -19,6 +19,10 @@
  */
 #include "muse_call.h"
 #include "muse_call_at.h"
+#include "sdkconfig.h"
+#if CONFIG_MUSE_SOUND_PLAY
+#include "muse_voice.h"
+#endif
 #include "muse_subs.h"
 
 #include <stdatomic.h>
@@ -27,6 +31,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "muse_press_order.h"
 #include "muse_touch.h"
 #include "muse_touch_log.h"
 
@@ -171,6 +176,12 @@ static void set_phase(muse_call_phase_t phase)
             }
         }
         if (starts) {
+#if CONFIG_MUSE_SOUND_PLAY
+            /* The raw mark: muse_call_unproven() needs a phase, and this one isn't stored yet. */
+            if (!(atomic_load(&s_call) & MUSE_CALL_WORD_UNPROVEN)) {
+                muse_voice_clip_call_started();   /* a sound asked for before the call is stale by its end */
+            }
+#endif
             s_close_gen = 0;         /* a new call: an older call's pending close is void */
             s_check_volume = true;   /* NVS writes: not here on the BLE worker */
             s_hinted = false;
@@ -187,7 +198,9 @@ static void set_phase(muse_call_phase_t phase)
 #endif
         if (phase == MUSE_CALL_NONE) {
             muse_subs_call_end();   /* the subtitles go with the call */
-            s_ended_us = now_us();   /* muse_call_ended_within() */
+            if (!muse_call_unproven()) {
+                s_ended_us = now_us();   /* the owner's call alone leaves a tail (muse_call_ended_within) */
+            }
         }
         if (phase != MUSE_CALL_NONE && muse_state_asleep()) {
             /* The call's video is on its way: a sleeping screen refuses it
@@ -469,6 +482,11 @@ static void client_state(uint8_t state, bool unproven)
             call_store_unproven(true);
         }
     } else if (starts) {
+#if CONFIG_MUSE_SOUND_PLAY
+        if (muse_call_unproven()) {
+            muse_voice_clip_call_started();   /* an unproven call proven: the owner's starts here, not in set_phase */
+        }
+#endif
         call_store_unproven(false);   /* proven now (or the answer to the gadget's own start): the owner's call */
     }
     muse_call_phase_t phase = call_phase();
@@ -1540,6 +1558,12 @@ static struct {
     int64_t t0_us;    /* when (the End call tap's hold, for its log) */
 } s_press;
 
+void muse_call_touch_lost(void)
+{
+    s_press.down = false;
+    s_touch_t.down = 0;
+}
+
 void muse_call_card(bool up)
 {
     if (up == s_card) {
@@ -1743,11 +1767,13 @@ static void poll_video_touch(void)
 {
 #if CONFIG_MUSE_VIDEO
     static bool was_down;
+    static bool press_lost;
     static lv_point_t last;
     if (!s_touch || call_phase() == MUSE_CALL_NONE || !muse_video_drawing()) {
         if (was_down) {
             was_down = false;
-            s_press.down = false;
+            press_lost = false;
+            muse_call_touch_lost();
         }
         return;
     }
@@ -1755,15 +1781,31 @@ static void poll_video_touch(void)
     if (!read) {
         return;
     }
+    /* Clear only stale marks from before an active press began; while a press
+     * is down, keep any loss recorded by another poller (e.g. muse_touch_poll)
+     * until this press releases. */
+    if (!was_down) {
+        muse_input_touch_take_lost();
+        press_lost = false;
+    }
     lv_indev_data_t d = { 0 };
     read(s_touch, &d);
+    if (muse_input_touch_take_lost()) {
+        press_lost = true;
+    }
     bool down = d.state == LV_INDEV_STATE_PRESSED;
     if (down && !was_down) {
+        press_lost = false;
         press_down(d.point.x, d.point.y, false, false);   /* the call's video: never a talk surface */
     } else if (down) {
         press_move(d.point.x, d.point.y);
     } else if (was_down) {
-        press_up(last.x, last.y);
+        if (press_lost) {
+            muse_call_touch_lost();   /* ended by failed reads: cancel, never tap End call */
+        } else {
+            press_up(last.x, last.y);
+        }
+        press_lost = false;
     }
     if (down) {
         last = d.point;

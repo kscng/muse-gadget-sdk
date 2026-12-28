@@ -33,6 +33,12 @@ static bool speaker_on = true, expect_silence;
 static int audio_writes;
 bool muse_settings_lift_wake(void) { return lift; }
 bool muse_settings_face_down_quiet(void) { return quiet; }
+#if CONFIG_MUSE_SCREEN_ROTATION
+#include "muse_rotation.h"
+static int orientation = MUSE_ROTATE_AUTO;   /* Display > Orientation: Auto, or a fixed angle */
+int muse_settings_orientation(void) { return orientation; }
+int muse_settings_upright(void) { return 0; }
+#endif
 bool muse_settings_speaker_on(void) { return speaker_on; }
 bool muse_state_asleep(void) { return asleep; }
 static esp_err_t enable(bool on) { enabled = on; enable_calls++; return enable_error; }
@@ -226,6 +232,60 @@ static void runtime_test(void)
     assert(!muse_motion_active() && !muse_motion_quiet());
 }
 
+#if CONFIG_MUSE_SCREEN_ROTATION
+/* Auto alone keeps the sensor on while awake. After a fault nothing retries it on its own, but a switch turned back
+ * on does, as without Auto (devices/README.md): both gestures off then one on, or Orientation off Auto and back. */
+static void rotation_test(void)
+{
+    sample = upright;
+    assert(!muse_motion_tick(0));
+    assert(enabled && muse_motion_active() && enable_calls == 1);
+    for (int t = 100; t <= 700; t += 100) assert(!muse_motion_tick(t));
+    assert(muse_motion_edge() == 0);
+    asleep = true;                               /* off while the screen is (no gesture wants it) */
+    assert(!muse_motion_tick(800));
+    assert(!enabled && !muse_motion_active() && muse_motion_edge() == -1);
+    asleep = false;
+    assert(!muse_motion_tick(900));
+    assert(enabled && muse_motion_active());
+    quiet = true;                                /* face-down quiet on beside it */
+    assert(!muse_motion_tick(1000) && enabled && muse_motion_active());
+    uint32_t t = 1100;
+    for (int fault = 0; fault < 2; fault++) {
+        read_error = ESP_ERR_TIMEOUT;
+        assert(!muse_motion_tick(t += 100));
+        assert(!muse_motion_active() && !enabled && muse_motion_edge() == -1);
+        read_error = ESP_OK;
+        int calls = enable_calls, previous = reads;
+        for (int i = 0; i < 20; i++) assert(!muse_motion_tick(t += 100));
+        assert(enable_calls == calls && reads == previous);   /* no fault retry loop */
+        if (fault == 0) {
+            quiet = false;                       /* both gestures off, then one back on */
+            assert(!muse_motion_tick(t += 100) && !muse_motion_active());
+            quiet = true;
+        } else {
+            orientation = 0;                     /* Orientation off Auto, then back */
+            assert(!muse_motion_tick(t += 100) && !muse_motion_active());
+            orientation = MUSE_ROTATE_AUTO;
+        }
+        assert(!muse_motion_tick(t += 100));
+        assert(enabled && muse_motion_active() && enable_calls == calls + 1 && reads == previous + 1);
+    }
+    read_error = ESP_ERR_TIMEOUT;                /* one gesture swapped for the other isn't both off: no retry */
+    assert(!muse_motion_tick(t += 100) && !muse_motion_active());
+    read_error = ESP_OK;
+    int calls = enable_calls;
+    lift = true;
+    assert(!muse_motion_tick(t += 100));
+    quiet = false;
+    for (int i = 0; i < 20; i++) assert(!muse_motion_tick(t += 100));
+    assert(enable_calls == calls && !muse_motion_active());
+}
+#endif
+
+static i2c_master_bus_handle_t bsp_i2c_get_handle(void) { return (void *)1; }
+#include "s3_18_motion.inc"
+
 static void driver_test(void)
 {
     muse_motion_sample_t a = {123,123,123};
@@ -247,6 +307,20 @@ static void driver_test(void)
     assert(muse_qmi8658_read(&a) == ESP_OK);
     assert(a.x == 1000 && a.y == -1000 && a.z == 1999);
     assert(muse_qmi8658_enable((void *)1, false) == ESP_OK && regs[8] == 0);
+    /* Exercise the S3-18 hooks through the same fake I2C device. */
+    assert(motion_enable(true) == ESP_OK);
+    regs[0x36] = regs[0x38] = regs[0x39] = 0;
+    regs[0x3a] = 0xc0;
+    assert(motion_read(&a) == ESP_OK && a.x == 0 && a.y == 0 && a.z == 1000);
+    regs[0x3a] = 0x40;
+    assert(motion_read(&a) == ESP_OK && a.z == -1000);
+    regs[0x3a] = 0;
+    regs[0x36] = 0x40;
+    regs[0x38] = 0x20;
+    assert(motion_read(&a) == ESP_OK && a.x == 500 && a.y == 1000 && a.z == 0);
+    regs[0x2e] = 0;
+    assert(motion_read(&a) == ESP_ERR_NOT_FINISHED && a.x == 500 && a.y == 1000);
+    assert(motion_enable(false) == ESP_OK && regs[8] == 0);
     bus_error = ESP_ERR_TIMEOUT;
     assert(muse_qmi8658_enable((void *)1, true) == ESP_ERR_TIMEOUT);
     assert(muse_qmi8658_read(&a) == ESP_ERR_TIMEOUT);
@@ -364,6 +438,9 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "audio")) audio_test();
     else if (!strcmp(argv[1], "sleep")) sleep_test();
     else if (!strcmp(argv[1], "lowering")) lowering_test();
+#if CONFIG_MUSE_SCREEN_ROTATION
+    else if (!strcmp(argv[1], "rotation")) rotation_test();
+#endif
     else assert(0);
     return 0;
 }

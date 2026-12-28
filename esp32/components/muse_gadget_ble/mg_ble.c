@@ -35,6 +35,7 @@
 #include "muse_restart.h"
 #include "muse_stack.h"
 #include "esp_timer.h"
+#include "soc/soc_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -48,6 +49,7 @@
 #include "muse_local_press.h"
 #endif
 #include "host/ble_gap.h"
+#include "mbedtls/platform_util.h"
 #include "mg_link_answer.h"
 #include "mg_link_close.h"
 #include "host/ble_gatt.h"
@@ -112,9 +114,6 @@ static const char *PLAY_TAG = "mg.play";   /* on the Nordic UART mirror (tag pre
 #else
 #define PLAYER_STACK 4096
 #endif
-#define PLAY_CHUNK (MG_PLAY_OUT_RATE * (MG_PLAY_CHUNK_US / 1000) / 1000)   /* 10 ms at 16 kHz: what the player writes at a time */
-#define PLAY_TAIL_CHUNKS 5                /* silence after a stream, so the DMA holds no stale audio */
-#define PLAY_FLUSH_FADE (MG_PLAY_OUT_RATE / 200)   /* a flush fades the FIFO's first 5 ms out, then silence */
 #define NUS_RING 2048
 #define NUS_LINE 160
 
@@ -230,7 +229,7 @@ static mg_video_caps_t s_video_caps;   /* what stream_video's capabilities repor
 #if CONFIG_MUSE_GADGET_BLE_QUEUE
 static mg_queue_t s_queue;
 static const esp_partition_t *s_queue_part;
-static uint32_t s_forget_ms;   /* the last mg_ble_queue_forget (mg_now_ms), once s_forgot */
+static int64_t s_forget_ms;   /* the last mg_ble_queue_forget, in ms on esp_timer's 64-bit clock, once s_forgot */
 static bool s_forgot;
 #endif
 static bool s_have_queue;
@@ -2895,6 +2894,7 @@ static int mg_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
     }
     uint16_t n = 0;
     if (ble_hs_mbuf_to_flat(ctxt->om, buf, len, &n) != 0) {
+        mbedtls_platform_zeroize(buf, len);
         free(buf);
         return BLE_ATT_ERR_UNLIKELY;
     }
@@ -2906,6 +2906,7 @@ static int mg_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
         mg_unlock();
     }
     if (xQueueSend(s_events, &ev, 0) != pdTRUE) {
+        mbedtls_platform_zeroize(buf, len);
         free(buf);   /* the worker is swamped; like a lost write-without-response */
     }
     return 0;
@@ -5022,11 +5023,15 @@ static void session_store_pending(void)
 }
 #endif
 
-/* Recorded before the pairing changed hands (queued, or still recording then): the last owner's. Under the lock. */
+/* Recorded before the pairing changed hands (queued, or still recording then): the last owner's. Under the lock.
+ * start_ms is mg_now_ms() at the clip's start, which wraps every 49.7 days: it goes on the 64-bit clock by its age
+ * (a clip is saved seconds after it starts), so a forget weeks ago never reads as after the clip. */
 static bool clip_stale(uint32_t start_ms)
 {
 #if CONFIG_MUSE_GADGET_BLE_QUEUE
-    return s_forgot && (int32_t)(start_ms - s_forget_ms) < 0;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    int64_t start = now_ms - (uint32_t)((uint32_t)now_ms - start_ms);
+    return s_forgot && start < s_forget_ms;
 #else
     (void)start_ms;
     return false;
@@ -5212,7 +5217,7 @@ static void worker(void *arg)
                 if (ev.conn_gen != s_conn_gen || s_conn == BLE_HS_CONN_HANDLE_NONE) {
                     /* Written on a connection that has since ended: never run against the next one. */
                     mg_unlock();
-                    memset(ev.data, 0, ev.len);
+                    mbedtls_platform_zeroize(ev.data, ev.len);
                     free(ev.data);
                     break;
                 }
@@ -5224,7 +5229,7 @@ static void worker(void *arg)
                 log_output_note();
                 link_check();   /* push-to-talk on or off */
                 mg_unlock();
-                memset(ev.data, 0, ev.len);
+                mbedtls_platform_zeroize(ev.data, ev.len);   /* a write's bytes (tokens, proofs) */
                 free(ev.data);
                 break;
             case EV_CLIP:
@@ -5437,8 +5442,8 @@ bool mg_ble_av_clock(uint32_t *frame, int32_t *pos_us)
 static void player(void *arg)
 {
     (void)arg;
-    static const int16_t silence[PLAY_CHUNK];
-    static int16_t fifo[MG_PLAY_MAX_OUT + PLAY_CHUNK];
+    static const int16_t silence[MG_PLAY_CHUNK];
+    static int16_t fifo[MG_PLAY_MAX_OUT + MG_PLAY_CHUNK];
     static uint8_t frames[MG_PLAY_MAX_POP];
     mg_dec_t *dec = NULL;
     uint32_t stream = 0;
@@ -5462,12 +5467,17 @@ static void player(void *arg)
     static mg_chain_t chain;
     mg_chain_init(&chain, s_platform.speaker_chain_reset ? s_platform.speaker_chain : NULL, s_platform.speaker_chain_reset);
     int16_t *const chain_scratch = fifo + MG_PLAY_MAX_OUT;
-    _Static_assert(MG_PLAY_MAX_OUT >= PLAY_CHUNK, "the chain's scratch is the FIFO's last chunk");
+    _Static_assert(MG_PLAY_MAX_OUT >= MG_PLAY_CHUNK, "the chain's scratch is the FIFO's last chunk");
     static mg_trim_t trim;   /* the drift trim, per stream */
     mg_trim_reset(&trim);
+    bool spoke = false;   /* this stream wrote some of its audio to the speaker */
     for (;;) {
         mg_lock();
         mg_play_state_t state = s_play.state;
+        if (state != MG_PLAY_IDLE) {
+            s_play.writing = true;
+        }
+        bool claimed = mg_proto_speaker_claimed(&s_proto);   /* the device's sound or turn has the speaker */
         bool fresh = state != MG_PLAY_IDLE && (!dec || s_play.stream != stream);
         /* The adaptive start's move at this stream's start, logged with it. */
         const char *start_note = fresh ? s_play.start_note : NULL;
@@ -5530,12 +5540,14 @@ static void player(void *arg)
                 mg_chain_discard(&chain);   /* the touch-down silenced the speaker: none of the chain's tail plays */
             }
             nrewind = 0;   /* a dropped reply's (a hold's stop_streaming drop, a client's): never played */
-            for (int i = 0; i < PLAY_TAIL_CHUNKS; i++) {
-                speaker(mg_chain_silence(&chain, silence, chain_scratch, PLAY_CHUNK), PLAY_CHUNK);   /* its tail out */
+            /* One that never played, held for the device's sound: no tail over that sound. */
+            for (int i = 0; (spoke || !claimed) && i < MG_PLAY_TAIL_CHUNKS; i++) {
+                speaker(mg_chain_silence(&chain, silence, chain_scratch, MG_PLAY_CHUNK), MG_PLAY_CHUNK);   /* its tail out */
             }
         }
         if (state == MG_PLAY_IDLE) {
             mg_lock();
+            s_play.writing = false;   /* its popped chunk and its tail are out (a new stream sets it again) */
             mg_play_release(&s_play);
             mg_unlock();
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -5565,8 +5577,20 @@ static void player(void *arg)
                 ESP_LOGI(PLAY_TAG, "resumed after the talk press (a tap; %lu ms held)", (unsigned long)(kept_us / 1000));
             }
         }
-        if (held && !fresh) {
+        if (held) {
+            /* Before a new stream's decoder too: one held from its start opens none until it may play. */
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));   /* the turn's, the sound's or the press's; their end kicks */
+            continue;
+        }
+        if (fresh && state == MG_PLAY_DONE) {
+            /* Ended before it played (held, then keep with nothing buffered): no decoder for it, since a failed
+             * open would answer its keep with a drop. */
+            stream = new_stream;
+            mg_lock();
+            if (s_play.stream == stream && s_play.state == MG_PLAY_DONE) {
+                mg_proto_stream_finished(&s_proto);
+            }
+            mg_unlock();
             continue;
         }
         if (fresh) {
@@ -5575,6 +5599,7 @@ static void player(void *arg)
             }
             stream = new_stream;
             pp = new_pp;
+            spoke = false;
             memset(&st, 0, sizeof(st));
             memset(&spk, 0, sizeof(spk));
             s_boost.env = 0;
@@ -5620,21 +5645,22 @@ static void player(void *arg)
             if (nrewind && flush_seq == flush_seen) {
                 mg_play_ramp_in(rewind, nrewind, MG_REWIND_RAMP);
                 speaker(rewind, nrewind);   /* post-chain already: as it is */
+                spoke = true;
             } else if (nrewind) {
                 mg_chain_discard(&chain);   /* a flush in the pause took the reply: the chain's part of it too */
             }
             nrewind = 0;
             if (nfifo) {
                 boost(fifo, nfifo);
-                size_t padded = (nfifo + PLAY_CHUNK - 1) / PLAY_CHUNK * PLAY_CHUNK;
-                memset(fifo + nfifo, 0, (padded - nfifo) * sizeof(int16_t));
+                size_t padded = mg_play_pad_chunk(fifo, nfifo);
                 mg_chain_audio(&chain, fifo, padded);
                 mg_level_add(&spk, fifo, nfifo, speaker_muted());
                 speaker(fifo, padded);
+                spoke = true;
                 nfifo = 0;
             }
-            for (int i = 0; i < PLAY_TAIL_CHUNKS; i++) {
-                speaker(mg_chain_silence(&chain, silence, chain_scratch, PLAY_CHUNK), PLAY_CHUNK);   /* its last 2 ms play */
+            for (int i = 0; (spoke || !claimed) && i < MG_PLAY_TAIL_CHUNKS; i++) {
+                speaker(mg_chain_silence(&chain, silence, chain_scratch, MG_PLAY_CHUNK), MG_PLAY_CHUNK);   /* its last 2 ms play */
             }
             mg_lock();
             bool keep = s_play.done_keep;
@@ -5664,11 +5690,7 @@ static void player(void *arg)
                 nfifo = 0;
                 mg_chain_discard(&chain);
             }
-            size_t fade = nfifo < PLAY_FLUSH_FADE ? nfifo : PLAY_FLUSH_FADE;
-            for (size_t i = 0; i < fade; i++) {
-                fifo[i] = (int16_t)((int32_t)fifo[i] * (int32_t)(fade - i) / (int32_t)(fade + 1));
-            }
-            nfifo = fade;
+            nfifo = mg_play_flush_fade(fifo, nfifo);
             if (!mg_dec_flush(dec)) {
                 ESP_LOGW(PLAY_TAG, "flush: the decoder didn't restart");
             }
@@ -5680,6 +5702,7 @@ static void player(void *arg)
              * speaker, ramped in, then the FIFO and the ring, every sample once and in order. */
             mg_play_ramp_in(rewind, nrewind, MG_REWIND_RAMP);
             speaker(rewind, nrewind);   /* post-chain already; the chain goes on from the next sample */
+            spoke = true;
             nrewind = 0;
         }
         if (st.idle_gaps != idle_seen) {
@@ -5701,9 +5724,7 @@ static void player(void *arg)
             live_shrunk_seen = live_shrunk;
         }
         /* With a live depth the trim's target follows the allowance and stays within the depth plus it (mg_play.h). */
-        trim.live_cap_us = live_us ? (int32_t)(live_us + live_allow_us - (out_us == MG_PLAY_DEPTH_UNKNOWN ? 0 : out_us)) : 0;
-        trim.live_allow_us = live_us ? (int32_t)live_allow_us : 0;
-        trim.repay_room = held_us >= MG_PLAY_REPAY_ROOM_US;
+        mg_trim_follow(&trim, live_us, live_allow_us, out_us, held_us);
         mg_trim_event_t tev = mg_trim_update(&trim, esp_timer_get_time(), held_us, trim_playing);
         if (tev != MG_TRIM_NONE) {
             char tl[48];
@@ -5711,22 +5732,23 @@ static void player(void *arg)
             ESP_LOGI(PLAY_TAG, "%s", tl);
         }
         if (n) {
-            size_t got = mg_dec_run(dec, frames, n, fifo + nfifo, MG_PLAY_MAX_OUT + PLAY_CHUNK - nfifo);
-            nfifo += mg_trim_run(&trim, fifo + nfifo, got, MG_PLAY_MAX_OUT + PLAY_CHUNK - nfifo);
+            size_t got = mg_dec_run(dec, frames, n, fifo + nfifo, MG_PLAY_MAX_OUT + MG_PLAY_CHUNK - nfifo);
+            nfifo += mg_trim_run(&trim, fifo + nfifo, got, MG_PLAY_MAX_OUT + MG_PLAY_CHUNK - nfifo);
             if (trim.repaid_now) {
                 trim.repaid_now = false;
                 ESP_LOGI(PLAY_TAG, "repaid");
             }
         } else if (conceal) {
             /* A gap: LC3's concealment or a faded repeat, after what the FIFO holds (mg_play counts it). */
-            nfifo += mg_dec_conceal(dec, fifo + nfifo, MG_PLAY_MAX_OUT + PLAY_CHUNK - nfifo, MG_PLAY_CHUNK_US);
+            nfifo += mg_dec_conceal(dec, fifo + nfifo, MG_PLAY_MAX_OUT + MG_PLAY_CHUNK - nfifo, MG_PLAY_CHUNK_US);
         }
-        if (nfifo >= PLAY_CHUNK) {
-            size_t whole = nfifo / PLAY_CHUNK * PLAY_CHUNK;
+        if (nfifo >= MG_PLAY_CHUNK) {
+            size_t whole = nfifo / MG_PLAY_CHUNK * MG_PLAY_CHUNK;
             boost(fifo, whole);
             mg_chain_audio(&chain, fifo, whole);
             mg_level_add(&spk, fifo, whole, speaker_muted());
             speaker(fifo, whole);
+            spoke = true;
             if (n) {
                 mg_lct_mark(MG_LCT_T6P_AUDIO_PLAYED);   /* a call's first reply audio (once per call) */
             }
@@ -5747,7 +5769,7 @@ static void player(void *arg)
         } else if (!n) {
             /* prebuffering at the start (mg_play counts it), or a stream with nothing to play */
             av_publish(false, 0, 0);   /* no reply audio: no clock for the picture */
-            speaker(mg_chain_silence(&chain, silence, chain_scratch, PLAY_CHUNK), PLAY_CHUNK);
+            speaker(mg_chain_silence(&chain, silence, chain_scratch, MG_PLAY_CHUNK), MG_PLAY_CHUNK);
         }
     }
 }
@@ -5952,7 +5974,7 @@ bool mg_ble_queue_forget(const char *why)
     }
     mg_lock();
     unsigned clips = s_queue.count;
-    s_forget_ms = mg_now_ms();   /* a clip recorded before this is the last owner's (save_clip) */
+    s_forget_ms = esp_timer_get_time() / 1000;   /* a clip recorded before this is the last owner's (save_clip) */
     s_forgot = true;
     /* Also after a failed one this boot: its clips are still in flash. The
      * mark goes before the head's erase: a power cut from here on still wipes
@@ -6155,14 +6177,21 @@ void mg_ble_init(const mg_ble_platform_t *platform)
 #if CONFIG_MUSE_GADGET_BLE_SESSION
     if (s_platform.session_credentials && s_platform.session_state && s_platform.session_message
         && s_platform.proof_key && s_platform.proof_clear) {
+#if defined(SOC_ESP_NIMBLE_CONTROLLER) && SOC_ESP_NIMBLE_CONTROLLER
+#define MG_SESSION_RX_FRAMES 0   /* native NimBLE controller (e.g. ESP32-C6, ESP32-S31): no host ACL pool; keep cfg.window */
+#elif defined(CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT) && CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT > 4
+#define MG_SESSION_RX_FRAMES (CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT - 3)
+#else
+#define MG_SESSION_RX_FRAMES 0   /* host ACL pool absent or <= 4 buffers: falls back to unbounded (keep cfg.window) */
+#endif
         size_t max = CONFIG_MUSE_GADGET_BLE_SESSION_MAX_MESSAGE;
-        /* The window is the whole buffer: a message is credited back once
-         * the session code takes it, so one larger than the window could
-         * never finish. The buffer (MG_SESSION_BUF_SIZE(max), 18 KB) is taken
-         * only while a session is open and given back when it ends or the
-         * link goes (no idle memory: on the C6 it's internal RAM).
-         * Outbound: what the session code's largest envelope needs, and as
-         * much again. */
+        /* Host-ACL-pool targets (!SOC_ESP_NIMBLE_CONTROLLER) cap hello's window
+         * via rx_frames (leaving 3 ACL buffers for other channels); larger
+         * messages complete via give_early() (see README.md for limits). The
+         * buffer (MG_SESSION_BUF_SIZE(max), 18 KB) is taken only while a
+         * session is open and given back when it ends or the link goes (no idle
+         * memory: on the C6 it's internal RAM). Outbound: what the session
+         * code's largest envelope needs, and as much again. */
         s_session_cfg = (mg_session_config_t){
             .buf = NULL,
             .alloc = session_ring_alloc,
@@ -6179,6 +6208,7 @@ void mg_ble_init(const mg_ble_platform_t *platform)
             .client_refreshes = true,
 #endif
             .sealed_clear = MG_SEALED_CLEAR,
+            .rx_frames = MG_SESSION_RX_FRAMES,
         };
         cfg.session = &s_session_cfg;
     }

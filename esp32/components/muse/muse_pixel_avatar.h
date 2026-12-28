@@ -27,6 +27,11 @@ bool muse_pixel_avatar_poll(void);
 /* Call after a real Built-in/My Muse transition, including a round trip back
  * to Personal. Revokes prior acquisitions/uploads immediately; no file I/O. */
 void muse_pixel_avatar_source_changed(void);
+/* Select the local pairing-bound pack or the existing avatar-bound pack. The
+ * pixel style (set_enabled, pixel.on/off) is a separate setting. */
+bool muse_pixel_avatar_local_source(void);
+bool muse_pixel_avatar_select_local_source(bool local);
+bool muse_pixel_avatar_set_enabled(bool enabled);
 /* A non-NULL authoritative generation hides stale models immediately. NULL
  * still/source teardown does not erase known generation information. */
 void muse_pixel_avatar_identity(const uint8_t source_key[32]);

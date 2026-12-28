@@ -18,10 +18,10 @@ limitations under the License.
 
 A small MP3 decoder by lieff, for playing replies through a TTS API of your own.
 
-| | |
+| Property | Details |
 |---|---|
 | Upstream | https://github.com/lieff/minimp3 |
-| Version | commit `ea99364f61c14656440e8d77e9c233ccf3124633` (2026-07-27) |
+| Version | commit `43ca0d8b20ff6a03c69de11f355364fc290c0cb7` (2026-12-25) |
 | License | CC0-1.0, public domain. See [`LICENSE`](LICENSE). |
 
 ## What's upstream and what's ours
@@ -36,6 +36,8 @@ A small MP3 decoder by lieff, for playing replies through a TTS API of your own.
 
 Don't edit or restyle `include/minimp3.h`, and don't add a Meta copyright
 header to it. Set build options in `src/minimp3.c` instead.
+
+`tests/test_minimp3.py` checks every mixed row against the decoder.
 
 ## Updating
 

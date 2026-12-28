@@ -46,9 +46,17 @@ SCHEMA_VERSION = 1
 MAX_VERSION_CHARS = 31
 MAX_CAUSE_CHARS = 47
 MAX_DETAIL_CHARS = 95
+# At most, for the pairing's lock around a read and save of the record: one held longer (a cleanup stalled on a hung
+# mount, in this process or another) never holds up the service's start, its stop or its event loop. Past it, the
+# record is neither read nor saved (_locked()).
+RECORD_LOCK_WAIT_S = 2.0
 
 _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 _started = time.monotonic()
+# What this process left undone for want of the pairing's lock, per state directory, done by its next record
+# transaction that gets it (_catch_up_locked()): "run", the version of a run whose start never took up the record;
+# "sent", a report sent and still saved.
+_undone: dict[Path, dict] = {}
 
 
 def enabled() -> bool:
@@ -79,20 +87,32 @@ def watch_run(version: str, directory: Path | None = None) -> Iterator[None]:
 
 
 def pending_message(directory: Path | None = None) -> dict | None:
-    """The ``link.error_report`` message waiting to be sent, if any."""
+    """The ``link.error_report`` message waiting to be sent, if any.
+
+    What this run couldn't do to the record for want of the pairing's lock is done first, if the lock is free now
+    (never waiting for it: this runs on the event loop): a start's crash report is made, a sent one goes. A report
+    this run sent is never given again."""
     if not enabled():
         return None
+    if _undone_in(directory):
+        _locked(directory, lambda: _catch_up_locked(directory), wait=0)
     report = _load(directory).get("pending")
-    if not isinstance(report, dict):
+    if not isinstance(report, dict) or report == _undone_in(directory).get("sent"):
         return None
     return {"method": "link.error_report", "report": report}
 
 
-def mark_sent(directory: Path | None = None) -> None:
-    with _record_lock(directory):
+def mark_sent(directory: Path | None = None, *, report: dict | None = None) -> None:
+    """``report`` (or whatever is waiting) was sent: it goes. While the pairing's lock can't be had, it stays saved,
+    but this run doesn't send it again, and it goes with the run's next record transaction that gets the lock."""
+    def mark() -> None:
+        _catch_up_locked(directory)
         saved = _load(directory)
-        if saved.pop("pending", None) is not None:
+        if "pending" in saved and (report is None or saved["pending"] == report):
+            del saved["pending"]
             _save(saved, directory)
+    if not _locked(directory, mark) and report is not None:
+        _undone_in(directory)["sent"] = report
 
 
 def run_alive(run: object) -> bool:
@@ -106,32 +126,58 @@ def run_alive(run: object) -> bool:
             and (pid == os.getpid() or _is_running(pid)))
 
 
-@contextlib.contextmanager
-def _record_lock(directory: Path | None):
-    """The pairing's lock, held across every read of the record and its save: an owner change (config.forget_owner(),
-    save_pairing()) never lands between the two, which would bring the last owner's report or run back. No lock to be
-    had (a state directory that can't be made): the record is read and saved without it, as the run goes on without
-    its record."""
+def _locked(directory: Path | None, transaction, wait: float | None = None) -> bool:
+    """Runs ``transaction`` under the pairing's lock, which every read of the record and its save hold: an owner
+    change (config.forget_owner(), save_pairing()) never lands between the two, which would bring the last owner's
+    report or run back to the next owner. No lock to be had within ``wait`` (RECORD_LOCK_WAIT_S by default: one held
+    elsewhere, or a state directory that can't be made): False, and the record is neither read nor saved, so the run
+    goes on at once without it."""
     try:
-        lock = config.owner_lock(directory)
+        lock = config.owner_lock(directory, timeout=RECORD_LOCK_WAIT_S if wait is None else wait)
         lock.__enter__()
+    except BlockingIOError:
+        if wait is None:
+            log.warning("the pairing's lock is held elsewhere; the run record is left as it is for now")
+        return False
     except OSError:
-        yield
-        return
+        return False
     try:
-        yield
+        transaction()
     finally:
         lock.__exit__(None, None, None)
+    return True
 
 
-def _begin_run(version: str, directory: Path | None) -> None:
-    with _record_lock(directory):
+def _undone_in(directory: Path | None) -> dict:
+    return _undone.setdefault(Path(directory or config.state_dir()), {})
+
+
+def _catch_up_locked(directory: Path | None) -> None:
+    """Under the lock, what this run left undone for want of it: a report it sent goes (if it is still the one
+    saved), then the start's work, if it never got the lock, is done now, from the record as it is now (anything of
+    an owner since replaced has gone with them)."""
+    undone = _undone_in(directory)
+    sent = undone.pop("sent", None)
+    if sent is not None:
+        saved = _load(directory)
+        if saved.get("pending") == sent:
+            del saved["pending"]
+            _save(saved, directory)
+    version = undone.pop("run", None)
+    if version is not None:
         _begin_run_locked(version, directory)
 
 
-def _begin_run_locked(version: str, directory: Path | None) -> None:
+def _begin_run(version: str, directory: Path | None) -> None:
+    """Until it gets the lock, the record isn't this run's: what the last run left stays as it is, for this run's
+    next record transaction (pending_message(), the run's end or crash) or the next run's start to take up."""
     global _started
     _started = time.monotonic()
+    _undone_in(directory)["run"] = version
+    _locked(directory, lambda: _catch_up_locked(directory))
+
+
+def _begin_run_locked(version: str, directory: Path | None) -> None:
     saved = _load(directory)
     previous = saved.get("run")
     reason = _how_it_ended(previous)
@@ -181,8 +227,13 @@ def _how_it_ended(run: object) -> str | None:
 
 
 def _record_exception(exc: Exception, directory: Path | None) -> None:
-    with _record_lock(directory):
+    """Without the lock, the record stays as it is: the next start reports this run, if it had taken the record up,
+    as an unclean exit, or else what the last run left."""
+    def record() -> None:
+        _catch_up_locked(directory)
         _record_exception_locked(exc, directory)
+    if not _locked(directory, record):
+        _undone_in(directory).pop("run", None)   # over: nothing takes the record up for it any more
 
 
 def _record_exception_locked(exc: Exception, directory: Path | None) -> None:
@@ -204,8 +255,13 @@ def _record_exception_locked(exc: Exception, directory: Path | None) -> None:
 
 
 def _end_run(directory: Path | None) -> None:
-    with _record_lock(directory):
+    """Without the lock, the record stays as it is: the next start reports this run, if it had taken the record up,
+    as an unclean exit, or else what the last run left."""
+    def end() -> None:
+        _catch_up_locked(directory)
         _end_run_locked(directory)
+    if not _locked(directory, end):
+        _undone_in(directory).pop("run", None)   # over: nothing takes the record up for it any more
 
 
 def _end_run_locked(directory: Path | None) -> None:

@@ -25,6 +25,7 @@
  *   muse_apps_chat.c    chat_*
  *   muse_apps_files.c   file_read, state_*
  *   muse_apps_dev.c     dev_*
+ *   muse_apps_snd.c     snd_*
  *
  * Installed apps (app.install, app.list, app.remove, app.run {id}) live in
  * muse_apps_store.c over muse_apps_catalog.c, and the launcher that opens
@@ -76,6 +77,8 @@ bool muse_apps_manifest_info(const uint8_t *bytes, size_t len, char *name, size_
 const char *muse_apps_name(void);
 /* The manifest lists this permission ("chat.read", "chat.send", "files.home"). */
 bool muse_apps_permitted(const char *perm);
+/* The API 1.x the running app's manifest asks for: what it knows of (0 without a manifest). */
+int muse_apps_api_minor(void);
 /* The manifest names this device in requires or uses. */
 bool muse_apps_device_allowed(const char *name);
 
@@ -173,6 +176,9 @@ void muse_apps_canvas_stop(void);
 void muse_apps_chat_stop(void);
 void muse_apps_files_stop(void);
 void muse_apps_dev_stop(void);
+void muse_apps_snd_stop(void);
+/* The next EV_SOUND for the app (muse_apps_snd.c), for the app task: false if none. */
+bool muse_apps_snd_take(int *left, int *played);
 void muse_apps_sys_stop(void);
 
 /* What Muse is doing, as GADGET_MUSE_*. */

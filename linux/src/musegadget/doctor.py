@@ -45,17 +45,28 @@ def check_pairing(directory: Path) -> CheckResult:
     except PermissionError:
         return {"name": "Pairing", "status": "FAIL", "detail": "Cannot read saved pairing.",
                 "hint": "Run sudo musegadget doctor to read the root-owned state directory."}
-    except ValueError:
+    except ValueError:   # not UTF-8 or not JSON: plain pair takes it, and checks again under the owner lock
         return {"name": "Pairing", "status": "FAIL", "detail": "Saved pairing is not valid JSON.",
-                "hint": "Run sudo musegadget pair --force to pair again."}
+                "hint": "Run sudo musegadget pair to pair again."}
     except OSError as exc:
         return {"name": "Pairing", "status": "FAIL",
                 "detail": f"Cannot read saved pairing (OS error {exc.errno}).",
                 "hint": f"Check the state directory: {directory}."}
     problem = config.pairing_problem(saved)
-    if problem is not None:
+    if problem is not None:   # a record the service won't use needs --force; anything else, plain pair
+        force = " --force" if isinstance(saved, dict) else ""
         return {"name": "Pairing", "status": "FAIL", "detail": problem,
-                "hint": "Run sudo musegadget pair --force to pair again."}
+                "hint": f"Run sudo musegadget pair{force} to pair again."}
+    state = config.pairing_state(directory)[0]
+    if state == config.GONE:   # removed meanwhile
+        return {"name": "Pairing", "status": "FAIL", "detail": "No saved pairing.",
+                "hint": "Run sudo musegadget pair, then add the device in the Muse app."}
+    if state == config.REJECTED:
+        return {"name": "Pairing", "status": "FAIL", "detail": "The Muse removed this device.",
+                "hint": "Run sudo musegadget pair to set it up again."}
+    if state != config.VALID:
+        return {"name": "Pairing", "status": "FAIL", "detail": "Cannot read whether the Muse removed this device.",
+                "hint": f"Check the state directory: {directory}."}
     return {"name": "Pairing", "status": "OK", "detail": "Device tokens are saved.",
             "hint": "This checks local structure, not whether Muse accepts the tokens."}
 
@@ -232,7 +243,7 @@ def _check_network_through(proxy: str) -> CheckResult:
     shown: str = network.proxy_display(proxy)
     if not network.proxy_supported(proxy):
         return {"name": "Muse API TCP", "status": "FAIL",
-                "detail": f"The proxy {shown} is not an http:// proxy.",
+                "detail": f"The proxy {shown} is not an http:// proxy or has an invalid URL.",
                 "hint": "musegadget supports HTTP CONNECT proxies only; set https_proxy to an http:// URL."}
     if network.is_online(timeout=5.0):
         return {"name": "Muse API TCP", "status": "OK",

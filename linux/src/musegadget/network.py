@@ -49,12 +49,18 @@ def api_proxy() -> str | None:
 
 def proxy_supported(proxy: str) -> bool:
     """True for an http:// proxy, the only kind every connection here can use."""
-    return urllib.parse.urlsplit(proxy).scheme.lower() == "http"
+    try:
+        return urllib.parse.urlsplit(proxy).scheme.lower() == "http"
+    except ValueError:
+        return False
 
 
 def proxy_display(proxy: str) -> str:
     """The proxy URL without any user name or password, safe to print."""
-    parts = urllib.parse.urlsplit(proxy)
+    try:
+        parts = urllib.parse.urlsplit(proxy)
+    except ValueError:
+        return "(invalid URL)"
     host = parts.hostname or ""
     if ":" in host:
         host = f"[{host}]"
@@ -67,8 +73,8 @@ def proxy_display(proxy: str) -> str:
 
 def _tunnel_opens(proxy: str, host: str, timeout: float) -> bool:
     """True if the proxy answers 2xx to an HTTP CONNECT for host:443."""
-    parts = urllib.parse.urlsplit(proxy)
     try:
+        parts = urllib.parse.urlsplit(proxy)
         port = parts.port
     except ValueError:
         return False
@@ -120,16 +126,17 @@ def _ssid_from_nmcli() -> str | None:
         return None
     try:
         out = subprocess.run(
-            ["nmcli", "-t", "-f", "ACTIVE,SSID", "device", "wifi", "list", "--rescan", "no"],
+            ["nmcli", "-t", "-f", "IN-USE,SSID", "device", "wifi", "list", "--rescan", "no"],
             capture_output=True, text=True, errors="replace", timeout=5, check=False,
         ).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     for line in out.splitlines():
-        # ACTIVE is yes or no, so the first colon ends it. In terse mode nmcli
-        # escapes the SSID's colons and backslashes with a backslash.
-        active, _, ssid = line.partition(":")
-        if active == "yes" and ssid:
+        # IN-USE is * or a space in every language (nmcli translates ACTIVE's
+        # yes and no), so the first colon ends it. In terse mode nmcli escapes
+        # the SSID's colons and backslashes with a backslash.
+        in_use, _, ssid = line.partition(":")
+        if in_use == "*" and ssid:
             return re.sub(r"\\(.)", r"\1", ssid)
     return None
 

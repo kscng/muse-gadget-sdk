@@ -14,10 +14,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import threading
+import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -26,10 +29,30 @@ from musegadget import pair as pair_module
 from musegadget.pair import PairOutcome, PairResult, SetupWindow, pair
 
 
+@pytest.mark.parametrize("seconds", ["0", "-1"])
+def test_nonpositive_pair_timeout_is_rejected_before_setup(monkeypatch, seconds):
+    monkeypatch.setattr(cli, "pair", lambda **kwargs: pytest.fail("unexpected Bluetooth setup"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["pair", "--timeout", seconds])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(("seconds", "duration"), [
+    (1, "1 second"), (45, "45 seconds"), (60, "1 minute"),
+    (61, "1 minute 1 second"), (90, "1 minute 30 seconds"), (600, "10 minutes"),
+])
+def test_pair_window_displays_exact_duration(seconds, duration, capsys):
+    cli._setup_open(SetupWindow("demo", seconds, has_sdk_token=True))
+    assert capsys.readouterr().out.startswith(f"Setup open for {duration}.")
+
+
 class FakeBleServer:
     def __init__(self, name, *, on_write, on_disconnect):
         self.name = name
         self.stopped = threading.Event()
+
+    def open(self):
+        pass
 
     def run(self):
         self.stopped.wait(5)
@@ -62,6 +85,7 @@ def state(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "musegadget.ble_server",
                         types.SimpleNamespace(BleServer=FakeBleServer))
     monkeypatch.setattr(pair_module, "BLE_SHUTDOWN_DELAY_S", 0)
+    monkeypatch.setattr(pair_module.network, "is_online", lambda timeout=5.0: True)  # no network in tests
     (tmp_path / config.IDENTITY_FILE).write_text(json.dumps({"mac": "02:00:00:ab:cd:ef"}))
     return tmp_path
 
@@ -72,7 +96,11 @@ def test_a_paired_device_is_left_alone_unless_forced(state, monkeypatch, capsys)
 
     assert cli.main(["pair", "--timeout", "60"]) == 1
     assert capsys.readouterr().err == "Already paired. Run `musegadget unpair` first, or pass --force.\n"
+    token = "mgst_" + "A" * 43
+    monkeypatch.setenv(config.SDK_TOKEN_ENV, token)
     assert cli.main(["pair", "--force", "--timeout", "60"]) == 0
+    warning = capsys.readouterr().err
+    assert "Security warning" in warning and token not in warning
 
 
 def test_an_invalid_sdk_token_stops_pairing_before_setup_opens(state, monkeypatch, capsys):
@@ -92,7 +120,10 @@ def test_completed_setup_reports_paired(state, monkeypatch, capsys):
     output = capsys.readouterr()
     assert output.out == ("Setup open for 2 minutes. In the Muse app, add a device\n"
                           "and choose MuseGadgetABCDEF.\nPaired.\n")
-    assert output.err == ("No SDK token yet. Get one at gadgets.muse.ai and run "
+    token_note, _, warning = output.err.partition("Security warning")
+    assert "configured Linux account" in warning and "run commands" in warning
+    assert "read, write or delete files" in warning and "without asking each time" in warning
+    assert token_note == ("No SDK token yet. Get one at gadgets.muse.ai and run "
                           "`bash install.sh --sdk-token mgst_…`; gadgets without one will stop pairing.\n")
 
 
@@ -159,6 +190,99 @@ def _credentials(access: str = "a"):
         api_url="https://api.example", api_url_v2="https://api.example")
 
 
+def test_setup_probes_the_network_before_it_opens_and_never_on_a_request(state, monkeypatch):
+    events = []
+    monkeypatch.setattr(pair_module.network, "is_online",
+                        lambda timeout=5.0: events.append("probe") or True)
+    handed = {}
+
+    class NetworkCapturingController(CompletingController):
+        def __init__(self, *, network, **kwargs):
+            super().__init__(**kwargs)
+            handed["network"] = network
+
+    monkeypatch.setattr(pair_module, "SetupController", NetworkCapturingController)
+    assert pair(on_open=lambda window: events.append("open"), timeout_s=60).outcome is PairOutcome.PAIRED
+    assert events == ["probe", "open"]
+    assert handed["network"].cached_online() is True
+    assert events == ["probe", "open"]  # answered from that probe
+
+
+def test_a_slow_first_probe_does_not_hold_setup_back(state, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(pair_module.network, "is_online", lambda timeout=5.0: release.wait(5))
+    monkeypatch.setattr(pair_module, "FIRST_PROBE_WAIT_S", 0.2, raising=False)
+    seen = {}
+
+    class NetworkCapturingController(SilentController):
+        def __init__(self, *, network, **kwargs):
+            super().__init__(**kwargs)
+            seen["network"] = network
+
+    def on_open(window):
+        seen["opened_after"] = time.monotonic() - start
+        seen["online_at_open"] = seen["network"].cached_online()
+
+    monkeypatch.setattr(pair_module, "SetupController", NetworkCapturingController)
+    answer = threading.Timer(2.0, release.set)  # the probe answers after 2 s
+    answer.start()
+    start = time.monotonic()
+    try:
+        assert pair(on_open=on_open, timeout_s=60).outcome is PairOutcome.WINDOW_CLOSED
+    finally:
+        release.set()
+        answer.cancel()
+    assert seen["opened_after"] < 1.0
+    assert seen["online_at_open"] is False  # offline until the probe answers
+
+
+def test_ctrl_c_while_the_first_probe_runs_closes_setup_quietly(state, monkeypatch):
+    made = []
+
+    class InterruptedNetwork(pair_module._SystemNetwork):
+        def start(self, *args):
+            made.append(self)
+            super().start(*args)
+            raise KeyboardInterrupt  # Ctrl-C while pair() waits for the first answer
+
+    monkeypatch.setattr(pair_module, "_SystemNetwork", InterruptedNetwork)
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    opened = []
+    try:
+        result = pair(on_open=opened.append, timeout_s=60)
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C while the network was probed escaped pair()")
+    assert result.outcome is PairOutcome.WINDOW_CLOSED and opened == []
+    assert made[0]._stopped.is_set()  # its probe thread stops with setup
+
+
+def test_bluetooth_that_wont_turn_on_is_reported_without_probing_the_network(state, monkeypatch):
+    probes = []
+    release = threading.Event()
+
+    def slow_probe(timeout=5.0):
+        probes.append(timeout)
+        return release.wait(5)
+
+    class BlockedBleServer(FakeBleServer):
+        def open(self):
+            raise pair_module.BluetoothUnavailable("Bluetooth is turned off (rfkill soft block).")
+
+    monkeypatch.setattr(pair_module.network, "is_online", slow_probe)
+    monkeypatch.setitem(sys.modules, "musegadget.ble_server", types.SimpleNamespace(BleServer=BlockedBleServer))
+    answer = threading.Timer(2.0, release.set)
+    answer.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(pair_module.BluetoothUnavailable):
+            pair(on_open=lambda window: None, timeout_s=60)
+    finally:
+        release.set()
+        answer.cancel()
+    assert time.monotonic() - start < 1.0
+    assert probes == []
+
+
 def test_a_new_pairing_offers_and_stores_its_node_id(state, monkeypatch):
     # A new pairing offers gadget- + the identity's six hex digits in
     # get_device_info and the transcript, and stores it in the same write as
@@ -204,6 +328,177 @@ def test_a_pairing_without_a_node_id_is_paired_again(state, capsys):
     assert "paired:    no. Saved pairing has no node id" in out and "musegadget pair --force" in out
 
 
+def _removed_pairing(state):
+    (state / config.OWNED_MARK_FILE).touch()   # a state directory of this package's
+    pairing = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1, "node_id": "gadget-abcdef"}
+    config.save_json(config.PAIRING_FILE, pairing)
+    config.mark_rejected(pairing)
+
+
+def test_a_pairing_the_muse_removed_doesn_t_keep_setup_from_opening(state, monkeypatch):
+    _removed_pairing(state)
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    windows = []
+    assert pair(on_open=windows.append, timeout_s=120) == PairResult(PairOutcome.PAIRED)
+    assert windows
+
+
+def test_info_says_a_pairing_the_muse_removed_isn_t_paired(state, capsys):
+    _removed_pairing(state)
+    assert cli.main(["info"]) == 0
+    assert "paired:    no. The Muse removed this device" in capsys.readouterr().out
+
+
+def test_a_forced_pairing_isn_t_stopped_by_a_removal_mark_that_isn_t_text(state, monkeypatch):
+    _removed_pairing(state)
+    (state / config.REJECTED_FILE).write_bytes(b"\xff\xfe")
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    assert pair(on_open=lambda window: None, force=True, timeout_s=120) == PairResult(PairOutcome.PAIRED)
+
+
+@pytest.mark.parametrize("saved", ["", '{"access_token": "a"', "[]"])
+def test_a_pairing_file_that_holds_no_record_doesn_t_keep_setup_from_opening(state, monkeypatch, saved):
+    (state / config.PAIRING_FILE).write_text(saved)   # empty, a partial write, not a record
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    assert pair(on_open=lambda window: None, timeout_s=120) == PairResult(PairOutcome.PAIRED)
+
+
+def test_plain_pair_leaves_a_pairing_whose_removal_mark_can_t_be_read(state, monkeypatch):
+    (state / config.OWNED_MARK_FILE).touch()
+    pairing = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1, "node_id": "gadget-abcdef"}
+    config.save_json(config.PAIRING_FILE, pairing)
+    config.save_json("owner-notes.json", {"kept": True})
+    (state / config.REJECTED_FILE).write_text('{"pairing": "ab')   # can't be read
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    assert pair(on_open=lambda window: None, timeout_s=120) == PairResult(PairOutcome.ALREADY_PAIRED)
+    assert config.load_json(config.PAIRING_FILE) == pairing
+    assert config.load_json("owner-notes.json") == {"kept": True}
+
+
+def test_plain_pair_leaves_a_pairing_it_couldn_t_read_for_a_moment(state, monkeypatch):
+    (state / config.OWNED_MARK_FILE).touch()
+    pairing = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1, "node_id": "gadget-abcdef"}
+    config.save_json(config.PAIRING_FILE, pairing)
+    config.save_json("owner-notes.json", {"kept": True})
+    real_load, denied = config.load_json, []
+
+    def once_denied(name, *args, **kwargs):   # a transient EACCES
+        if name == config.PAIRING_FILE and not denied:
+            denied.append(True)
+            raise PermissionError(13, "Permission denied")
+        return real_load(name, *args, **kwargs)
+    monkeypatch.setattr(config, "load_json", once_denied)
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    assert pair(on_open=lambda window: None, timeout_s=120) == PairResult(PairOutcome.ALREADY_PAIRED)
+    assert config.load_json(config.PAIRING_FILE) == pairing
+    assert config.load_json("owner-notes.json") == {"kept": True}
+
+
+def test_a_pairing_saved_while_setup_is_open_survives_a_plain_pair(state, monkeypatch):
+    # Setup opened over a pairing the Muse removed; another setup saves a
+    # valid one before this one completes: it stays.
+    (state / config.OWNED_MARK_FILE).touch()
+    old = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1, "node_id": "gadget-abcdef"}
+    config.save_json(config.PAIRING_FILE, old)
+    config.mark_rejected(old)
+    newer = {**old, "access_token": "newer"}
+    monkeypatch.setattr(pair_module.muse_api, "fetch_vms_with_status", lambda *args: ([{"vm_id": "vm"}], 200))
+    statuses, saved = [], []
+
+    class ProvisioningController:
+        def __init__(self, *, transport, on_complete, provision, **kwargs):
+            self.transport, self.provision = transport, provision
+
+        def start(self):
+            config.save_pairing(newer)   # the other setup, meanwhile
+            saved.append(config.load_json(config.PAIRING_FILE))
+            try:
+                self.provision(_credentials("this one"), lambda save: save())
+            except pair_module.ProvisionFailed as err:
+                statuses.append(err.status)
+            self.transport.stop()
+
+        def stop(self):
+            pass
+    monkeypatch.setattr(pair_module, "SetupController", ProvisioningController)
+    pair(on_open=lambda window: None, timeout_s=120)
+    assert statuses == ["error_storage"] and config.load_json(config.PAIRING_FILE) == saved[0]
+    assert saved[0]["access_token"] == "newer"
+
+
+def test_a_pairing_that_can_t_be_saved_for_an_ownership_error_tells_the_app(state, monkeypatch):
+    # The state directory's ownership can't be looked at (EIO): nothing is
+    # written, and setup reports a storage error instead of going silent.
+    custom = state / "custom"
+    custom.mkdir()
+    (custom / config.OWNED_MARK_FILE).touch()
+    monkeypatch.setenv(config.STATE_DIR_ENV, str(custom))
+    real_stat = config.os.stat
+
+    def eio(path, *args, **kwargs):
+        if str(path).endswith(config.OWNED_MARK_FILE):
+            raise OSError(5, "Input/output error")
+        return real_stat(path, *args, **kwargs)
+    monkeypatch.setattr(config.os, "stat", eio)
+    monkeypatch.setattr(pair_module.muse_api, "fetch_vms_with_status", lambda *args: ([{"vm_id": "vm"}], 200))
+    with pytest.raises(pair_module.ProvisionFailed) as failed:
+        pair_module._verify_and_save(_credentials("new"), lambda save: save(), "gadget-abcdef")
+    assert failed.value.status == "error_storage" and not (custom / config.PAIRING_FILE).exists()
+
+
+def test_a_forced_pairing_whose_unclear_mark_won_t_go_tells_the_app(state, monkeypatch):
+    # The new pairing is saved, but a mark that can't be read stays (EIO
+    # removing it): the service won't use the pairing, so the app is told.
+    (state / config.OWNED_MARK_FILE).touch()
+    (state / config.REJECTED_FILE).write_text("not a mark")
+    path_type = type(state)
+    real_unlink = path_type.unlink
+
+    def eio(self, *args, **kwargs):
+        if self.name == config.REJECTED_FILE:
+            raise OSError(5, "Input/output error")
+        return real_unlink(self, *args, **kwargs)
+    monkeypatch.setattr(path_type, "unlink", eio)
+    monkeypatch.setattr(pair_module.muse_api, "fetch_vms_with_status", lambda *args: ([{"vm_id": "vm"}], 200))
+    with pytest.raises(pair_module.ProvisionFailed) as failed:
+        pair_module._verify_and_save(_credentials("new"), lambda save: save(), "gadget-abcdef")
+    assert failed.value.status == "error_storage" and config.pairing_state()[0] == config.UNCLEAR
+
+
+def test_a_pairing_whose_mark_can_t_be_looked_at_saves_nothing_and_tells_the_app(state, monkeypatch):
+    # An EIO looking for the removal mark, before anything is written: the
+    # app is told, and nothing is saved (no pairing the service would use).
+    (state / config.OWNED_MARK_FILE).touch()
+    real_stat = config.os.stat
+
+    def eio(path, *args, **kwargs):
+        if str(path).endswith(config.REJECTED_FILE):
+            raise OSError(5, "Input/output error")
+        return real_stat(path, *args, **kwargs)
+    monkeypatch.setattr(config.os, "stat", eio)
+    monkeypatch.setattr(pair_module.muse_api, "fetch_vms_with_status", lambda *args: ([{"vm_id": "vm"}], 200))
+    with pytest.raises(pair_module.ProvisionFailed) as failed:
+        pair_module._verify_and_save(_credentials("new"), lambda save: save(), "gadget-abcdef")
+    assert failed.value.status == "error_storage" and not (state / config.PAIRING_FILE).exists()
+
+
+def test_plain_pair_without_access_to_the_state_says_to_use_sudo(state, monkeypatch, capsys):
+    real_load = config.load_json
+
+    def no_access(name, *args, **kwargs):   # the installed root-only state directory, as an ordinary user
+        if name == config.PAIRING_FILE:
+            raise PermissionError(13, "Permission denied", str(state / name))
+        return real_load(name, *args, **kwargs)
+
+    def never_opened(*args, **kwargs):
+        raise AssertionError("setup opened")
+    monkeypatch.setattr(config, "load_json", no_access)
+    monkeypatch.setattr(pair_module, "SetupController", never_opened)
+    assert cli.main(["pair", "--timeout", "60"]) == 1
+    err = capsys.readouterr().err
+    assert "run this with sudo" in err and "Already paired" not in err
+
+
 def test_setup_closed_before_its_shutdown_delay_leaves_nothing_running(state, monkeypatch):
     # Paired, then the window closed (or Ctrl-C) before the delay that lets the phone read the last status: pair()
     # returns and nothing stops the next setup's server later.
@@ -225,3 +520,233 @@ def test_setup_closed_before_its_shutdown_delay_leaves_nothing_running(state, mo
         for timer in set(threading.enumerate()) - before:
             if isinstance(timer, threading.Timer):
                 timer.cancel()
+
+
+class DBusException(Exception):
+    def __init__(self, name):
+        super().__init__(name)
+        self.name = name
+
+    def get_dbus_name(self):
+        return self.name
+
+
+class FakeAdapter:
+    """One BlueZ adapter: setting Powered raises ``powered_error``; ``le`` is whether it can advertise LE, and
+    ``slots`` how many advertisements it has room for (SupportedInstances)."""
+
+    def __init__(self, powered_error=None, powered=False, le=True, slots=4, gone=None):
+        self.powered_error, self.powered, self.le, self.slots, self.alias = powered_error, powered, le, slots, None
+        self.gone = gone   # unplugged after BlueZ listed it: the error BlueZ answers with
+
+    def interfaces(self):
+        ifaces = {"org.bluez.Adapter1": {"Powered": self.powered}, "org.bluez.GattManager1": {}}
+        if self.le:
+            ifaces["org.bluez.LEAdvertisingManager1"] = {"SupportedInstances": self.slots}
+        return ifaces
+
+    def Get(self, interface, key):
+        if self.gone:
+            raise DBusException(self.gone)
+        return key
+
+    def Set(self, interface, key, value):
+        if key == "Powered":
+            if isinstance(self.powered_error, str):
+                raise DBusException(self.powered_error)
+            if self.powered_error:
+                raise self.powered_error
+            self.powered = value
+        if key == "Alias" and value != "Alias":   # setup's name, not the one teardown puts back
+            self.alias = value
+
+    def __getattr__(self, name):  # (un)registering the GATT app and advertisement
+        return lambda *args, **kwargs: None
+
+
+class FakeBlueZ:
+    """The system bus and BlueZ: ``adapters`` are paths whose adapters raise ``powered_error``, or a dict of
+    path to FakeAdapter."""
+
+    def __init__(self, adapters, powered_error):
+        self.adapters = adapters if isinstance(adapters, dict) else {
+            path: FakeAdapter(powered_error) for path in adapters}
+
+    @property
+    def powered(self):
+        return any(adapter.powered for adapter in self.adapters.values())
+
+    def get_object(self, service, path):
+        return self.adapters.get(path, self)
+
+    def GetManagedObjects(self, dbus_interface):
+        return {path: adapter.interfaces() for path, adapter in self.adapters.items()}
+
+    def __getattr__(self, name):  # signal receivers
+        return lambda *args, **kwargs: None
+
+
+def pair_over_bluez(state, monkeypatch, rfkill=(), adapters=("/org/bluez/hci0",), powered_error=None):
+    """``musegadget pair`` with the real BleServer over a fake system bus, its setup window closing at once.
+
+    ``rfkill`` are fake rfkill switches, each (adapter, type, soft, hard): the adapter (such as hci0) owns
+    it, or None for one that belongs to no adapter. Returns the exit code and the bus.
+    """
+    bus = FakeBlueZ(adapters, powered_error)
+    decorator = lambda *args, **kwargs: (lambda f: f)  # noqa: E731
+    service = types.SimpleNamespace(Object=type("Object", (), {"__init__": lambda self, *args: None}),
+                                    method=decorator, signal=decorator)
+    exceptions = types.SimpleNamespace(DBusException=DBusException)
+    mainloop = types.SimpleNamespace(glib=types.SimpleNamespace(DBusGMainLoop=lambda **kwargs: None))
+    dbus = types.SimpleNamespace(SystemBus=lambda: bus, Interface=lambda obj, interface: obj, Boolean=bool,
+                                 String=str, ObjectPath=str, exceptions=exceptions, service=service,
+                                 mainloop=mainloop)
+    loop = types.SimpleNamespace(run=lambda: None, quit=lambda: None)
+    glib = types.SimpleNamespace(MainLoop=lambda: loop, unix_signal_add=lambda *args: None, PRIORITY_DEFAULT=0)
+    for name, module in {"dbus": dbus, "dbus.exceptions": exceptions, "dbus.service": service,
+                         "dbus.mainloop": mainloop, "dbus.mainloop.glib": mainloop.glib,
+                         "gi": types.SimpleNamespace(), "gi.repository": types.SimpleNamespace(GLib=glib)}.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    spec = importlib.util.spec_from_file_location(
+        "musegadget.ble_server", Path(pair_module.__file__).with_name("ble_server.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, "musegadget.ble_server", module)
+    module.SYSFS_CLASS = state / "class"
+    for index, (adapter, kind, soft, hard) in enumerate(rfkill):
+        entry = state / "class" / "rfkill" / f"rfkill{index}"
+        entry.mkdir(parents=True)
+        for name, value in (("type", kind), ("soft", soft), ("hard", hard)):
+            (entry / name).write_text(f"{value}\n")
+        if adapter:   # as sysfs shows it under its adapter too
+            (state / "class" / "bluetooth" / adapter).mkdir(parents=True, exist_ok=True)
+            (state / "class" / "bluetooth" / adapter / entry.name).symlink_to(entry)
+    monkeypatch.setattr(pair_module, "SetupController", SilentController)
+    return cli.main(["pair", "--timeout", "60"]), bus
+
+
+SOFT_BLOCK = "Bluetooth is turned off (rfkill soft block): run `rfkill unblock bluetooth` as root and pair again.\n"
+HARD_BLOCK = "Bluetooth is turned off by a hardware switch (rfkill hard block): turn the switch on and pair again.\n"
+NOT_ON = "Bluetooth didn't turn on: check `rfkill list` and `bluetoothctl show`, then pair again.\n"
+
+
+@pytest.mark.parametrize("rfkill,error,message", [
+    ([("hci0", "bluetooth", 1, 0), (None, "bluetooth", 0, 1), (None, "wlan", 0, 0)], "org.bluez.Error.Failed",
+     SOFT_BLOCK),
+    ([("hci0", "bluetooth", 1, 1)], "org.bluez.Error.Blocked", HARD_BLOCK),
+    ([("hci0", "bluetooth", 0, 0), ("hci1", "bluetooth", 1, 0)], "org.bluez.Error.Failed", NOT_ON),
+], ids=["soft block", "hard block", "only another radio blocked"])
+def test_an_adapter_that_wont_turn_on_says_why_before_setup_opens(state, monkeypatch, capsys, rfkill, error,
+                                                                 message):
+    assert pair_over_bluez(state, monkeypatch, rfkill, powered_error=error)[0] == 1
+    assert capsys.readouterr() == ("", message)
+
+
+@pytest.mark.parametrize("rfkill,message", [
+    ([], "No Bluetooth adapter found; pairing needs Bluetooth LE.\n"),
+    ([(None, "bluetooth", 0, 1)], HARD_BLOCK),
+], ids=["none", "switched off"])
+def test_no_adapter_says_so(state, monkeypatch, capsys, rfkill, message):
+    assert pair_over_bluez(state, monkeypatch, rfkill, adapters=())[0] == 1
+    assert capsys.readouterr() == ("", message)
+
+
+def test_an_adapter_that_turns_on_opens_setup_whatever_other_radios_are_blocked(state, monkeypatch, capsys):
+    code, bus = pair_over_bluez(state, monkeypatch, [(None, "bluetooth", 0, 1), ("hci1", "bluetooth", 1, 0),
+                                                     (None, "wlan", 1, 0)])
+
+    assert bus.powered and code == 1
+    output = capsys.readouterr()
+    assert output.out.startswith("Setup open for 1 minute.")
+    assert output.err.endswith("Setup window closed without pairing.\n")
+
+
+@pytest.mark.parametrize("first, second, used", [
+    ({"powered_error": "org.bluez.Error.Blocked"}, {}, 1),   # an onboard radio soft-blocked, a USB one working
+    ({"powered_error": "org.bluez.Error.Busy"}, {}, 1),      # one still changing power
+    ({"le": False}, {}, 1),                                  # a radio that can't advertise LE
+    ({}, {"powered": True}, 0),                              # BlueZ's order, as main, even with the other on
+    ({}, {"powered": True, "slots": 0}, 0),                  # on, but its advertising slots are all taken
+    ({"gone": "org.freedesktop.DBus.Error.UnknownObject"}, {}, 1),   # unplugged once listed
+    ({"gone": "org.freedesktop.DBus.Error.UnknownMethod"}, {}, 1),   # the same, as libdbus names it
+], ids=["first blocked", "first busy", "first not LE", "first off second on", "second on but full", "first gone",
+        "first gone (libdbus)"])
+def test_setup_opens_on_an_adapter_that_can_serve_it(state, monkeypatch, capsys, first, second, used):
+    first, second = FakeAdapter(**first), FakeAdapter(**second)
+    code, bus = pair_over_bluez(state, monkeypatch, [("hci0", "bluetooth", 1 if first.powered_error else 0, 0)],
+                                adapters={"/org/bluez/hci0": first, "/org/bluez/hci1": second})
+
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
+    chosen, other = (first, second) if used == 0 else (second, first)
+    assert chosen.powered and chosen.alias and not other.alias
+    if used == 1:
+        assert not first.powered
+
+
+def test_setup_opens_on_an_adapter_still_publishing_its_le_manager(state, monkeypatch, capsys):
+    attached = FakeAdapter(le=False)   # BlueZ publishes Adapter1 before LEAdvertisingManager1
+    code, _ = pair_over_bluez(state, monkeypatch, adapters={"/org/bluez/hci0": attached})
+
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
+    assert attached.powered and attached.alias
+
+
+def test_setup_prefers_an_adapter_still_starting_to_one_with_no_advertising_slot(state, monkeypatch, capsys):
+    starting, full = FakeAdapter(le=False), FakeAdapter(powered=True, slots=0)
+    code, _ = pair_over_bluez(state, monkeypatch, adapters={"/org/bluez/hci0": starting, "/org/bluez/hci1": full})
+
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
+    assert starting.powered and starting.alias and not full.alias
+
+
+def test_with_no_adapter_advertising_yet_setup_takes_them_in_bluez_order(state, monkeypatch, capsys):
+    starting, classic = FakeAdapter(le=False), FakeAdapter(le=False, powered=True)   # being on says nothing of LE
+    code, _ = pair_over_bluez(state, monkeypatch, adapters={"/org/bluez/hci0": starting, "/org/bluez/hci1": classic})
+
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
+    assert starting.powered and starting.alias and not classic.alias
+
+
+def test_a_blocked_adapter_doesnt_hide_one_still_starting(state, monkeypatch, capsys):
+    starting, blocked = FakeAdapter(le=False), FakeAdapter("org.bluez.Error.Blocked")
+    code, _ = pair_over_bluez(state, monkeypatch, [("hci1", "bluetooth", 1, 0)],
+                              adapters={"/org/bluez/hci0": starting, "/org/bluez/hci1": blocked})
+
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
+    assert starting.powered and starting.alias
+
+
+def test_setup_looks_again_when_the_adapters_it_listed_fail(state, monkeypatch, capsys):
+    starting = FakeAdapter(le=False)   # hci0 not yet publishing its LE manager
+    unplugged = FakeAdapter(powered=True, gone="org.freedesktop.DBus.Error.UnknownObject")
+    listings = []
+    listing = FakeBlueZ.GetManagedObjects
+
+    def list_again(self, dbus_interface):
+        listings.append(dbus_interface)
+        if len(listings) > 1:   # by the second listing hci0 has started and hci1 is gone
+            starting.le = True
+            self.adapters.pop("/org/bluez/hci1", None)
+        return listing(self, dbus_interface)
+
+    monkeypatch.setattr(FakeBlueZ, "GetManagedObjects", list_again)
+    code, _ = pair_over_bluez(state, monkeypatch, adapters={"/org/bluez/hci0": starting,
+                                                            "/org/bluez/hci1": unplugged})
+
+    assert code == 1 and capsys.readouterr().out.startswith("Setup open for 1 minute.")
+    assert starting.powered and starting.alias
+
+
+def test_a_blocked_adapter_is_reported_rather_than_one_with_no_advertising_slot(state, monkeypatch, capsys):
+    full = FakeAdapter(powered=True, slots=0)
+    code, _ = pair_over_bluez(state, monkeypatch, [("hci0", "bluetooth", 1, 0)],
+                              adapters={"/org/bluez/hci0": FakeAdapter("org.bluez.Error.Blocked"),
+                                        "/org/bluez/hci1": full})
+
+    assert code == 1 and capsys.readouterr() == ("", SOFT_BLOCK)
+    assert not full.alias
+
+
+def test_ctrl_c_while_bluetooth_starts_closes_setup_quietly(state, monkeypatch, capsys):
+    assert pair_over_bluez(state, monkeypatch, powered_error=KeyboardInterrupt)[0] == 1
+    assert capsys.readouterr() == ("", "Setup window closed without pairing.\n")

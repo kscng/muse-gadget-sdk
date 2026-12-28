@@ -85,7 +85,8 @@ The component's files:
   `muse_apps_canvas.c` (`cv_*`), `muse_apps_text.c` (the text LVGL keeps
   for objects of both APIs, charged to the budget; whole UTF-8 characters),
   `muse_apps_chat.c` (`chat_*`),
-  `muse_apps_files.c` (`file_read`, `state_*`) and `muse_apps_dev.c` (`dev_*`).
+  `muse_apps_files.c` (`file_read`, `state_*`), `muse_apps_dev.c` (`dev_*`) and
+  `muse_apps_snd.c` (`snd_*`: samples, played by Muse's voice task).
 - `muse_apps_store.c`: separate task that downloads, installs, removes and
   reads installed apps and does every flash write; `muse_apps_catalog.c`
   holds their plain-C catalog, tested on the host.
@@ -113,7 +114,7 @@ this component behind those guards too.
 
 ## API source and generated files
 
-API 1.3 is defined by [sdk/api/api.json](sdk/api/api.json). Its
+API 1.5 is defined by [sdk/api/api.json](sdk/api/api.json). Its
 [change rules](sdk/api/README.md) require stable ids and constant values;
 additions are minor versions, removals or incompatible changes are major.
 
@@ -154,13 +155,13 @@ The second command refreshes the copies of `gadget.h`, `build.py` and
 `sdk/examples/hello.c` inside MUSE.md. The embedded example uses the standalone
 `hello.c`/`gadget.h` layout delivered to Muse. Its `--check` fails on stale
 copies or if the guide
-exceeds the 192 KB accepted as one typed message (currently about 112 KB).
+exceeds the 192 KB accepted as one typed message (currently about 122 KB).
 
 ## App format, lifecycle and memory
 
 An app imports only from `gadget` (and `lvgl`), exports `on_start`, and optionally
 `on_event`, `on_frame` and `on_stop`. The `gadget.manifest` custom section
-(`GADGET_MANIFEST()` in `sdk/gadget.h`) gives `api` ("1.0", "1.1", "1.2" or "1.3"), `name`
+(`GADGET_MANIFEST()` in `sdk/gadget.h`) gives `api` ("1.0" to "1.5"), `name`
 (the folder name), `title`, `requires` and `uses`. Permissions are
 `chat.read`, `chat.send`, `files.home` and `files.gadget`. Device names in
 `requires`/`uses` control which devices the app can find; unmet requirements
@@ -169,8 +170,11 @@ refuse the app. Without a manifest an app has no permissions or devices.
 Apps live on the VM in `~/workspace/gadgets/apps/<name>/`; state goes in
 `~/workspace/gadgets/devices/<gadget>/state/<app>/`, which only the gadget
 writes. SDK examples live in `sdk/examples/`: hello, stopwatch, timer, chat,
-dashboard, canvas effects, orientation test and capacitive touch test.
-`sdk/build.py` uses wasi-sdk or Zig's clang (`pip install ziglang`), checking
+dashboard, canvas effects, orientation test, capacitive touch test and
+whoopie cushion (sound).
+`sdk/build.py` uses wasi-sdk or Zig's clang (ziglang 0.17.1, pinned with its
+wheels' hashes in `sdk/zig.txt`:
+`pip install --require-hashes -r components/muse_apps/sdk/zig.txt`), checking
 imports and signatures against `api.capabilities.json`, exports and the manifest.
 
 Each app's PSRAM budget is set at start: free PSRAM minus a 1 MB reserve for
@@ -221,9 +225,29 @@ remove. Secondary steps down; primary opens on release. A primary long
 press asks to remove if secondary exists to cancel; holding on to 2 s
 closes instead. Keyboards use arrows, Enter and Esc.
 
-The apps overlay enables LVGL PNG/JPEG decoders (`CONFIG_LV_USE_LODEPNG`,
-`CONFIG_LV_USE_TJPGD`; no progressive JPEG). Decoded images and canvases
-share a pixel limit equal to the screen's pixel count. `ui_image_load`
+The apps overlay enables LVGL's PNG decoder (`CONFIG_LV_USE_LODEPNG`). JPEG
+(no progressive) goes through LVGL's TJpgDec compiled into this component
+under private names (`muse_apps_tjpgd.c`: `muse_apps_jd_*`). LVGL's own
+copy (`CONFIG_LV_USE_TJPGD`) stays off: its global `jd_prepare`/`jd_decomp`
+take another `JDEC` layout than the ROM's that the face, `display.draw_url`
+and the Watcher's camera decode with (`rom/tjpgd.h`), and on the ESP32, S3
+and C3 they replace the ROM's for every caller. `cmake/rom_tjpgd.cmake`
+refuses it beside any `rom/tjpgd.h` caller and checks each linked image on
+a chip with the ROM decoder (it catches another copy where the ROM linker
+script only `PROVIDE`s the decoder: ESP32, S3, C3), from `main`'s CMake, so
+products are checked too. `muse_apps_tjpgd.c`
+compiles LVGL's `tjpgd.c` outside `lvgl__lvgl` (an `#include`, which
+`cmake/lvgl_component.cmake` doesn't see): a fix the build applies to LVGL's
+TJpgDec must cover this copy too. Decoded images and canvases share a
+pixel limit equal to the screen's pixel count. A PNG is checked against it
+from its header, and its inflate is capped at the scanlines that header
+declares (width, height, colour type, depth and interlacing; lodepng stops
+after the deflate block that passes the cap), before anything is decoded:
+keep both when changing `decode_png`. An app's
+image is pixels `decode_png` or the private TJpgDec made, never a file for
+LVGL: LVGL's own PNG decoder takes any image whose pixels start with a PNG
+signature for a file, so `components/muse/muse_ui.c` takes it out of LVGL's
+decoders when the UI starts (`lvgl_file_decoders_out`). `ui_image_load`
 fetches on its own PSRAM-stack thread. Fonts and decoders add about 320 KB
 of flash compared with no-apps firmware.
 
@@ -243,7 +267,9 @@ events. Other devices describe themselves, with no new WASM imports.
 
 `dev_*` reaches the registry; `device.guide` exposes it to Muse. Common
 capabilities register in `components/muse/board_capabilities.c` (battery
-on boards with `read_power`). Board files register other hardware under
+on boards with `read_power`; `speaker` on boards with a speaker codec, its
+tones played by the voice task while Muse is idle, `CAPABILITY_BUSY`, which
+apps see as `ERR_BUSY`, otherwise). Board files register other hardware under
 `CONFIG_CAPABILITIES_REGISTRY`; chip drivers belong in their board's CMake
 block, such as `components/muse/boards/bmi270_device.c` (`accel`, `gyro`,
 `steps` and `orientation`; the chip stays suspended until an app opens one). Apps know only the
@@ -258,7 +284,7 @@ of Link's three slots: a chat subscription plus another request. Requests
 carry `x-request-id` and `x-app-id`; refusals log status and the start of the
 body. State files are written whole in one multipart `POST /fs/upload`, the
 gadget's write route (`/fs/write` is the owner's). Chat holds eight
-messages (about 70 KB of the budget), with one unread `CHAT_TEXT` at a time.
+messages (about 80 KB of the budget), with one unread `CHAT_TEXT` at a time.
 
 Installed apps use the 2 MB `apps` LittleFS partition, up to 24 apps. Each
 `<sha256>.wasm` is written before `catalog.json` names it; the catalog is
@@ -311,9 +337,10 @@ via USB. `--vm PATH` runs a VM app; `--install PATH`/`--install-file APP`
 install, with `--id`, `--name`, `--icon`, `--color` overrides. `--run ID`,
 `--remove ID`, `--list`, `--launcher` and `--key` drive the remaining app
 controls. `--files`, `--file-put PATH`, `--file-upload FILE` (USB up to
-256 KB), `--file-remove NAME` drive files. `--put PATH APP` writes to the
-VM with gadget credentials (`POST /fs/upload`), only in an app's folder
-(`workspace/gadgets/apps/<name>/`). `--stop`, `--status`, `--logs`, `--api`
+256 KB), `--file-remove NAME` drive files. `--put PATH FILE` writes an app,
+or any file it reads (a sound, an image), to the VM with gadget credentials
+(`POST /fs/upload`), only in an app's folder (`workspace/gadgets/apps/<name>/`):
+an app goes in as `app.wasm`, another file under its own name. `--stop`, `--status`, `--logs`, `--api`
 (`--out api.capabilities.json` for `build.py --capabilities`), `--lvgl-api`
 (`--out lvgl.capabilities.json`, beside a standalone `build.py`) and `--event TYPE,A,B` support
 bench checks. `include/muse_apps.h` lists console lines, including
@@ -321,11 +348,13 @@ bench checks. `include/muse_apps.h` lists console lines, including
 
 ## Focused verification
 
-From `esp32/`, using a Python with `ziglang` or setting `WASI_SDK`:
+From `esp32/`, using a Python with the pinned `ziglang`
+(`pip install --require-hashes -r components/muse_apps/sdk/zig.txt`) or
+setting `WASI_SDK`:
 
 ```sh
 python3 -m unittest tests.test_wasm_apps tests.test_app_api \
-  tests.test_apps_ui tests.test_apps_lvgl tests.test_apps_dev tests.test_apps_vm \
+  tests.test_apps_ui tests.test_apps_lvgl tests.test_apps_dev tests.test_apps_snd tests.test_apps_vm \
   tests.test_apps_capabilities tests.test_app_store tests.test_app_files
 ```
 

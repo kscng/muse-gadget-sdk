@@ -97,13 +97,16 @@ typedef struct {
      * always this pair's setup's. Not set: the seal reads K through ops.proof_key. */
     uint8_t proof_k[32];
     bool proof_k_set;
+    /* Set with credentials() false: the device holds a credential it couldn't read whole now (a read error, or
+     * one held by a re-setup), so nothing can be checked against it. */
+    bool unreadable;
 } mg_session_creds_t;
 
 typedef struct {
     void *ctx;
     /* One Control notification; false if it couldn't go now. */
     bool (*notify)(void *ctx, const uint8_t *d, size_t n);
-    /* Fills the credential; false if the device holds no token. */
+    /* Fills the credential; false if the device holds no token, or none it can read now (c->unreadable). */
     bool (*credentials)(void *ctx, mg_session_creds_t *c);
     /* Stores a refreshed pair, both in one commit; false if it wasn't saved.
      * Called from mg_session_commit() with cfg.store_later. */
@@ -169,6 +172,10 @@ typedef struct {
     /* request_status caps: mg_session_cap_sealed_clear, and mg_proto refuses an unsealed token_proof clear
      * (insecure). CONFIG_MUSE_GADGET_SEALED_CLEAR, off by default. */
     bool sealed_clear;
+    /* Best-effort receive-window cap for host-ACL-pool targets: hello bounds
+     * window to at most (rx_frames - 1) * (MTU - 6); 0 leaves window unbounded.
+     * See components/muse_gadget_ble/README.md for scope and limits. */
+    uint16_t rx_frames;
 } mg_session_config_t;
 
 struct mgseal_keys;   /* mg_session_seal.h */
@@ -191,6 +198,7 @@ typedef struct {
      * (mgcommands.h, Device session; mg_session_ref.py). */
     uint32_t reask_hellos, reask_saved;
     uint32_t client_max, client_window;
+    uint32_t win;            /* hello's answered window (0 before a hello -> cfg.window) */
     uint32_t send_credit;    /* message bytes the device may still send */
     uint32_t owed_credit;    /* bytes to give back, not yet notified */
     uint32_t rx_credit;      /* what the client may still send (the window, less taken, plus given back) */

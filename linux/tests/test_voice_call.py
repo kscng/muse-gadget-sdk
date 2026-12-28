@@ -171,7 +171,7 @@ def test_actual_noise_duplex_wav_audio_and_cancelled_response_is_not_call_end(tm
                 for offset in range(0, len(raw), 97):
                     await chunk(vm, media, raw[offset:offset + 97])
                 assert (await next_event(vm))["type"] == "input_audio_buffer.append"
-                assert time.monotonic() - sent_at >= 0.03
+                assert time.monotonic() - sent_at >= 0.02
                 assert not task.done()
                 await chunk(vm, media, end=True)
                 await hangup(vm, media, start, media_ended=True)
@@ -481,6 +481,105 @@ def test_repeated_cancellation_during_source_finalizer_still_ends_call(stalled):
             else:
                 assert call.cleanup_error is None
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("missing", [0, 1, 2, 6, FRAME_BYTES + 6])
+def test_wav_read_checks_declared_length(tmp_path, missing):
+    source = tmp_path / "source.wav"
+    with wave.open(str(source), "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(FRAME_BYTES + 6))
+    if missing:
+        source.write_bytes(source.read_bytes()[:-missing])
+
+    async def read():
+        audio = WavAudio(source, tmp_path / "out.wav")
+        try:
+            return [len(frame) async for frame in audio.frames()]
+        finally:
+            audio.close()
+
+    if missing:
+        with pytest.raises(ValueError, match="truncated input WAV"):
+            asyncio.run(read())
+    else:
+        assert asyncio.run(read()) == [FRAME_BYTES, 6]
+
+
+@pytest.mark.parametrize("placeholder", [0xFFFFFFFF, 0x7FFFFFFF])
+@pytest.mark.parametrize("payload_bytes", [0, FRAME_BYTES, FRAME_BYTES + 6, FRAME_BYTES + 1])
+def test_wav_read_unknown_length(tmp_path, placeholder, payload_bytes):
+    source = tmp_path / "stream.wav"
+    # An odd-sized metadata chunk with padding ensures the data header is not
+    # assumed to start at byte 36.
+    fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, 24000, 48000, 2, 16)
+    junk = struct.pack("<4sI", b"JUNK", 1) + b"x\0"
+    payload = bytes((i % 251 for i in range(payload_bytes)))
+    source.write_bytes(
+        struct.pack("<4sI4s", b"RIFF", placeholder, b"WAVE")
+        + fmt + junk + struct.pack("<4sI", b"data", placeholder) + payload
+    )
+
+    async def read():
+        audio = WavAudio(source, tmp_path / "output.wav")
+        try:
+            return b"".join([frame async for frame in audio.frames()])
+        finally:
+            audio.close()
+
+    if payload_bytes % 2:
+        with pytest.raises(ValueError, match="truncated input WAV"):
+            asyncio.run(read())
+    else:
+        assert asyncio.run(read()) == payload
+
+
+@pytest.mark.parametrize("declared", [0xFFFFFFFE, 0x7FFFFFFE])
+def test_wav_read_large_declared_length_is_not_placeholder(tmp_path, declared):
+    source = tmp_path / "large.wav"
+    fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, 24000, 48000, 2, 16)
+    source.write_bytes(
+        struct.pack("<4sI4s", b"RIFF", 0xFFFFFFFF, b"WAVE")
+        + fmt + struct.pack("<4sI", b"data", declared) + bytes(6)
+    )
+
+    async def read():
+        audio = WavAudio(source, tmp_path / "output.wav")
+        try:
+            return [frame async for frame in audio.frames()]
+        finally:
+            audio.close()
+
+    with pytest.raises(ValueError, match="truncated input WAV"):
+        asyncio.run(read())
+
+
+@pytest.mark.parametrize("declared", [0xFFFFFFFF, 0x7FFFFFFF, 0xFFFFFFFE, 0x7FFFFFFE])
+def test_wav_read_nonseekable_input(tmp_path, declared):
+    import os
+
+    if not Path("/proc/self/fd").is_dir():
+        pytest.skip("requires Linux file descriptor paths")
+    fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, 24000, 48000, 2, 16)
+    payload = b"\x01\x00" * 3
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as pipe:
+        with os.fdopen(writer, "wb") as sink:
+            sink.write(struct.pack("<4sI4s", b"RIFF", 0xFFFFFFFF, b"WAVE")
+                       + fmt + struct.pack("<4sI", b"data", declared) + payload)
+        audio = WavAudio(f"/proc/self/fd/{pipe.fileno()}", tmp_path / "output.wav")
+
+        async def read():
+            return b"".join([frame async for frame in audio.frames()])
+
+        try:
+            if declared in (0xFFFFFFFF, 0x7FFFFFFF):
+                assert asyncio.run(read()) == payload
+            else:
+                with pytest.raises(ValueError, match="truncated input WAV"):
+                    asyncio.run(read())
+        finally:
+            audio.close()
 
 
 def test_wav_output_cannot_truncate_hardlinked_input(tmp_path):

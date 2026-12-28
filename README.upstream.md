@@ -32,11 +32,12 @@ We open sourced the SDKs and firmware here. It's built by hackers, for hackers,
 just for fun. Side effects of tinkering may include bricked boards, voided
 warranties, brownouts, or bankruptcies. Proceed at your own risk!
 
-| | |
+| Project | What it does |
 |---|---|
 | [**ESP32 Device SDK**](esp32) | Connect your ESP32 board to Muse through our open source SDK. Throw in a screen to show images, add audio in and out, or wire up other sensors. |
 | [**Linux Device SDK**](linux) | Turn that spare Raspberry Pi or Linux box into a Muse gadget. Hack in your own commands to let Muse handle sysadmin chores or your Home Assistant setup. |
 | [**Zephyr Device SDK**](zephyr) | A push-to-talk Bluetooth gadget for the Seeed XIAO nRF54L15 Sense: hold the button and talk to Muse, even offline. Built for that board; other Zephyr boards with a button and a microphone need a port. |
+| [**Beken Device SDK**](beken) | A Muse gadget on Beken's BK7258 AI Toy dev board: its two round screens are the avatar's eyes. Hold a key and talk to Muse over Bluetooth, have it take pictures, and give it its own Muse session over Wi-Fi. |
 | [**Muse Gadgets Test**](android/musegadgetstest) ([iPhone](ios/musegadgetstest)) | Stream your phone's camera, or a clip, to an ESP32 gadget's screen over Wi-Fi: H.264 or VP8 decoded on the board, 30 fps on the round 466 px boards. [`protocols/VIDEO.md`](protocols/VIDEO.md) explains how. |
 
 Before you flash or pair a gadget, get an
@@ -45,18 +46,19 @@ Before you flash or pair a gadget, get an
 token to pair.
 
 To install supported prebuilt ESP32 firmware without setting up ESP-IDF, use
-the [Muse Gadget Web Flasher](https://facebookincubator.github.io/muse-gadget-sdk/)
+the [Muse Gadget Web Flasher](https://meta.github.io/muse-gadget-sdk/)
 in Chrome or Edge on a desktop computer.
 
-ESP32 and Linux gadgets pair with the Muse app on iOS and Android, via
+ESP32, Beken and Linux gadgets pair with the Muse app on iOS and Android, via
 Settings > Devices. Turn on **Allow community devices** there first (under
 Developer mode), then look for devices prefixed with "MuseGadget".
 
-The Zephyr gadget, and ESP32 boards with musegadgets BLE audio turned on,
-talk to the Muse app over the BLE protocol in [`protocols/`](protocols).
+The Zephyr and Beken gadgets, and ESP32 boards with musegadgets BLE audio
+turned on, talk to the Muse app over the BLE protocol in [`protocols/`](protocols).
 [`xplat/`](xplat) holds C kept in one copy for the SDKs to share: the codecs
-and the device session library that the ESP32 and Zephyr SDKs build, and the
-Link setup and RNG libraries for gadget SDKs without their own.
+and the device session library that the ESP32, Zephyr and Beken SDKs build,
+Muse's `ble.*` commands that the ESP32 and Beken SDKs build, and the Link setup
+and RNG libraries for gadget SDKs without their own.
 Each SDK directory has a `README.md` to get started and an `AGENTS.md` for coding
 agents like [Muse Code](https://developer.meta.com/ai/lp/muse-code/).
 [`protocols/DEVICE.md`](protocols/DEVICE.md) says how a gadget describes itself
@@ -103,16 +105,19 @@ upstream licenses:
 | TensorFlow Lite Micro's microfrontend, for the opt-in wake word (registry component, not vendored) | [esphome/esp-micro-speech-features](https://github.com/esphome-libs/esp-micro-speech-features) | Apache-2.0 (TensorFlow Authors, Kevin Ahrendt); its kissfft files BSD-3-Clause (Mark Borgerding) |
 | [`esp32/components/muse_wakeword/models/hey_muse.pte`](esp32/components/muse_wakeword/models) | Trained for this SDK on public-domain, CC0 and CC BY data | Training data credits, as CC BY requires, in [`ATTRIBUTION.md`](esp32/components/muse_wakeword/models/ATTRIBUTION.md) |
 | [`esp32/main/pixel_font.c`](esp32/main/pixel_font.c) | Adafruit GFX `glcdfont.c` | BSD-2-Clause, in the file header |
-| [`esp32/components/muse/fonts/`](esp32/components/muse/fonts) | GNU Unifont 16.0.04, Noto Sans SC, Montserrat Medium via LVGL, and Montserrat SemiBold, subsets (see its README) | SIL Open Font License 1.1 (Unifont also GPL-2.0+ with the font embedding exception) |
+| [`muse_font_cjk_16.c`](esp32/components/muse/fonts/muse_font_cjk_16.c) and [`muse_font_latin_16.c`](esp32/components/muse/fonts/muse_font_latin_16.c) | [GNU Unifont](https://unifoundry.com/unifont/) 16.0.04, subsets (see the fonts' [`README.md`](esp32/components/muse/fonts/README.md)) | SIL Open Font License 1.1, or GPL-2.0+ with the font embedding exception, see [`LICENSE-unifont.txt`](esp32/components/muse/fonts/LICENSE-unifont.txt) |
+| [`muse_font_cjk_noto_16.c`](esp32/components/muse/fonts/muse_font_cjk_noto_16.c), [`muse_font_cjk_noto_tc_16.c`](esp32/components/muse/fonts/muse_font_cjk_noto_tc_16.c) and [`muse_font_cjk_24.c`](esp32/components/muse/fonts/muse_font_cjk_24.c) | [Noto Sans CJK](https://github.com/notofonts/noto-cjk)'s Noto Sans SC Medium, Noto Sans TC Medium and Noto Sans KR Medium 2.004, subsets | SIL Open Font License 1.1, see [`LICENSE-noto-cjk.txt`](esp32/components/muse/fonts/LICENSE-noto-cjk.txt) |
+| The Montserrat fonts in [`esp32/components/muse/fonts/`](esp32/components/muse/fonts): `muse_font_vi_*`, `muse_font_pt_*`, `muse_font_ellipsis_*` and `type/` | Montserrat Medium via LVGL, and Montserrat SemiBold, subsets (see its README) | SIL Open Font License 1.1, see [`LICENSE-montserrat.txt`](esp32/components/muse/fonts/LICENSE-montserrat.txt) |
 | [`card_font.h`](esp32/main/boards/olighker-esp32-aio-01-epd420-4c-muse/card_font.h) | Montserrat Regular, subset for the OLIGHKER status screen | SIL Open Font License 1.1, see [`montserrat-ofl.txt`](esp32/licenses/montserrat-ofl.txt) |
 | [`epd420_cjk.bin`](esp32/main/boards/olighker-esp32-aio-01-epd420-4c-muse/epd420_cjk.bin) | Noto Sans SC, subset for the OLIGHKER status screen | SIL Open Font License 1.1, see [`LICENSE-noto-sans-sc.txt`](esp32/licenses/LICENSE-noto-sans-sc.txt) |
 | [`esp32/components/muse/fonts/muse_font_emoji_16.c`](esp32/components/muse/fonts/muse_font_emoji_16.c) | [Twemoji](https://github.com/jdecked/twemoji) v16.0.1 graphics, 190 of them scaled to 16 px (see [`README.md`](esp32/components/muse/fonts/README.md)) | CC-BY 4.0, see [`LICENSE-twemoji.txt`](esp32/components/muse/fonts/LICENSE-twemoji.txt) |
 | [`web-flasher/vendor/esp-web-tools/`](web-flasher/vendor/esp-web-tools) | [ESP Web Tools](https://github.com/esphome/esp-web-tools) 10.4.0's `dist/web` bundle, from its npm package (see `SOURCE.json`) | Apache-2.0, see [`LICENSE`](web-flasher/vendor/esp-web-tools/LICENSE); the packages it bundles (Lit, Material Web, esptool-js, pako and others) in [`THIRD_PARTY_LICENSES.md`](web-flasher/vendor/esp-web-tools/THIRD_PARTY_LICENSES.md); its `stub_flasher_*.js` modules, esptool's flasher stubs, are GPL-2.0-or-later (Cesanta, Espressif; source and [`LICENSE-GPL-2.0`](web-flasher/vendor/esp-web-tools/LICENSE-GPL-2.0) there) |
-| [`esp32/main/fonts/epaper_154g_caption_font.h`](esp32/main/fonts/epaper_154g_caption_font.h) | GNU Unifont 16.0.04, subset (see [`README.md`](esp32/main/fonts/README.md)) | SIL Open Font License 1.1, or GPL-2.0+ with the font embedding exception |
+| [`esp32/main/fonts/epaper_154g_caption_font.h`](esp32/main/fonts/epaper_154g_caption_font.h) | GNU Unifont 16.0.04, subset (see [`README.md`](esp32/main/fonts/README.md)) | SIL Open Font License 1.1, or GPL-2.0+ with the font embedding exception, see [`LICENSE-unifont.txt`](esp32/components/muse/fonts/LICENSE-unifont.txt) |
 | [`esp32/components/muse/eink/fonts/montserrat.ttf`](esp32/components/muse/eink/fonts) | Montserrat Medium, via LVGL v9.5.0 | SIL Open Font License 1.1 |
 | [`esp32/components/muse/eink/fonts/unscii.ttf`](esp32/components/muse/eink/fonts) | unscii-8 | Public domain |
 | [`esp32/components/muse/eink/fonts/symbols.ttf`](esp32/components/muse/eink/fonts) | Font Awesome 5 Free, via LVGL v9.5.0 | SIL Open Font License 1.1 (icons CC BY 4.0) |
-| [`esp32/main/epd_ssd1677.c`](esp32/main/epd_ssd1677.c) | Seeed-reTerminal-E10xx-Firmware's SSD1677 refresh sequence | MIT, retained in the file header |
+| [`esp32/main/epd_ssd1677.c`](esp32/main/epd_ssd1677.c) | Seeed-reTerminal-E10xx-Firmware's SSD1677 and SSD2677 refresh sequences | MIT, retained in the file header |
+| [`esp32/components/muse/eink/freeink_idf_shim/SPI.h`](esp32/components/muse/eink/freeink_idf_shim/SPI.h) | [Free-Ink/freeink-sdk](https://github.com/Free-Ink/freeink-sdk)'s ESP-IDF `SPI.h`, with two accessors added | MIT, retained in the file header |
 | [`esp32/main/uc8179_gray4_lut.h`](esp32/main/uc8179_gray4_lut.h) | Seeed_GFX2's UC8179 four-gray waveforms | MIT, retained in the file header |
 | [`esp32/main/epd_it8951.c`](esp32/main/epd_it8951.c) | Seeed_GFX2's IT8951 command framing and ED103TC2 one-bit and four-bit modes | MIT, retained in the file header |
 | SSD1681 initialization sequence and waveform LUT in [`esp32/main/epd_ssd1681.c`](esp32/main/epd_ssd1681.c) | [waveshareteam/ESP32-S3-ePaper-1.54](https://github.com/waveshareteam/ESP32-S3-ePaper-1.54/tree/7bde32a670379d815618cbee374332c2c1a42c6c/02_Example/XiaoZhi)'s XiaoZhi V2 source, 78/xiaozhi-esp32 with Waveshare's board | MIT, see [`xiaozhi-esp32.txt`](esp32/devices/licenses/xiaozhi-esp32.txt) |
@@ -121,22 +126,40 @@ upstream licenses:
 | libwebp v1.6.0's WebP decoder, for the opt-in avatar sync (fetched at build time from a pinned archive, not vendored; see [`avatar_webp.cmake`](esp32/cmake/avatar_webp.cmake)) | [webmproject/libwebp](https://github.com/webmproject/libwebp) | BSD-3-Clause, Google's copyright, with Google's patent grant, see [`libwebp.txt`](esp32/licenses/libwebp.txt) |
 | libopus 1.6.1's CELT encoder and decoder, for the opt-in Opus over musegadgets BLE (fetched at build time from the release archive, checked against its SHA-256, not vendored; see [`opus_config.cmake`](esp32/components/libopus/opus_config.cmake)) | [xiph/opus](https://gitlab.xiph.org/xiph/opus), [opus-codec.org](https://opus-codec.org) | BSD-3-Clause, Xiph.Org and the other contributors' copyright, with the patent licenses its `COPYING` names, see [`libopus.txt`](esp32/licenses/libopus.txt) |
 | [`esp32/tests/vectors/esp_lvgl_adapter/pause_0.6.4.c`](esp32/tests/vectors/esp_lvgl_adapter/pause_0.6.4.c) | `esp_lv_adapter_pause()` from [espressif/esp_lvgl_adapter](https://components.espressif.com/components/espressif/esp_lvgl_adapter) 0.6.4, a test input for its pause fix | Apache-2.0, Espressif's copyright, as its header says |
+| [`esp32/tests/vectors/esp_lvgl_adapter/touch_read_0.6.4.c`](esp32/tests/vectors/esp_lvgl_adapter/touch_read_0.6.4.c) | `lvgl_touch_read()` from [espressif/esp_lvgl_adapter](https://components.espressif.com/components/espressif/esp_lvgl_adapter) 0.6.4, a test input for its interrupt-mode touch fix | Apache-2.0, Espressif's copyright, as its header says |
 | [`esp32/tests/vectors/h264/regress/`](esp32/tests/vectors/h264/regress) | tinyh264 regression corpus: frames of an x264 encode of [Big Buck Bunny](https://www.bigbuckbunny.org), (c) 2008 Blender Foundation | CC BY 3.0, credited in its [`README.md`](esp32/tests/vectors/h264/regress/README.md) |
 | [`esp32/tests/vectors/lvgl/transform_rows_9.6.0.c`](esp32/tests/vectors/lvgl/transform_rows_9.6.0.c) | LVGL 9.6.0's image-transform row walks, the fixture for `esp32/cmake/lvgl_transform_fix.cmake` | MIT, LVGL's copyright, kept in the file |
+| [`esp32/tests/vectors/lvgl/image_area_9.6.0.c`](esp32/tests/vectors/lvgl/image_area_9.6.0.c) | `lv_image_buf_get_transformed_area` from LVGL 9.6.0's `src/draw/lv_draw_image.c`, the fixture for `esp32/cmake/lvgl_transform_fix.cmake`'s image area fix | MIT, LVGL's copyright, kept in the file |
 | [`esp32/tests/vectors/lvgl/draw_buf_9.6.0.c`](esp32/tests/vectors/lvgl/draw_buf_9.6.0.c) | LVGL 9.6.0's `src/draw/lv_draw_buf.c`, a fixture for `esp32/cmake/lvgl_draw_buf_fix.cmake` | MIT, LVGL's copyright, kept in the file |
 | [`esp32/tests/vectors/lvgl/snapshot_9.6.0.c`](esp32/tests/vectors/lvgl/snapshot_9.6.0.c) | LVGL 9.6.0's `src/draw/snapshot/lv_snapshot.c`, a fixture for `esp32/cmake/lvgl_draw_buf_fix.cmake` | MIT, LVGL's copyright, kept in the file |
 | [`esp32/tests/vectors/lvgl/display_9.6.0.c`](esp32/tests/vectors/lvgl/display_9.6.0.c) | LVGL 9.6.0's `src/display/lv_display.c`, a fixture for `esp32/cmake/lvgl_draw_buf_fix.cmake` | MIT, LVGL's copyright, kept in the file |
 | [`zephyr/src/zephyr/smp.c`](zephyr/src/zephyr/smp.c) | [Zephyr](https://github.com/zephyrproject-rtos/zephyr) v4.4.2 `subsys/mgmt/mcumgr/transport/src/smp.c`, with three changes marked in the file | Apache-2.0, Runtime.io's and Nordic Semiconductor's copyright, in the file header |
-| [`xplat/libsbc`](xplat/libsbc) (built by `esp32/components/libsbc`; the ESP32 and Zephyr gadgets use it) | [google/libsbc](https://github.com/google/libsbc) | Apache-2.0, Google's copyright, see [`LICENSE`](xplat/libsbc/LICENSE) |
-| [`xplat/liblc3`](xplat/liblc3) (built by `esp32/components/liblc3`; the ESP32 and Zephyr gadgets use it) | [google/liblc3](https://github.com/google/liblc3) | Apache-2.0, Google's copyright, see [`LICENSE`](xplat/liblc3/LICENSE) |
-| [`xplat/lc3fx`](xplat/lc3fx) (built by `esp32/components/liblc3` for chips without an FPU; for the same BLE gadgets) | fixed-point port of [google/liblc3](https://github.com/google/liblc3) (the Muse Gadgets copy, see `VENDORED.md`) | Apache-2.0, a derivative of liblc3, see [`LICENSE`](xplat/lc3fx/LICENSE) |
+| [`xplat/libsbc`](xplat/libsbc) (built by `esp32/components/libsbc`, `zephyr/cmake/mg_common.cmake` and `beken/components/mg_codecs`; used by the ESP32, Zephyr and Beken gadgets) | [google/libsbc](https://github.com/google/libsbc) | Apache-2.0, Google's copyright, see [`LICENSE`](xplat/libsbc/LICENSE) |
+| [`xplat/liblc3`](xplat/liblc3) (built by `esp32/components/liblc3` and `zephyr/cmake/mg_common.cmake`; used by the ESP32 and Zephyr gadgets; the Beken gadget neither builds nor includes it: it uses `xplat/lc3fx`) | [google/liblc3](https://github.com/google/liblc3) | Apache-2.0, Google's copyright, see [`LICENSE`](xplat/liblc3/LICENSE) |
+| [`xplat/lc3fx`](xplat/lc3fx) (built by `esp32/components/liblc3` for chips without an FPU and by `beken/components/mg_codecs`; used by the ESP32 gadgets on those chips and the Beken gadget) | fixed-point port of [google/liblc3](https://github.com/google/liblc3) (the Muse Gadgets copy, see `VENDORED.md`) | Apache-2.0, a derivative of liblc3, see [`LICENSE`](xplat/lc3fx/LICENSE) |
 | [`android/lc3-kotlin`](android/lc3-kotlin) | Kotlin translation of [google/liblc3](https://github.com/google/liblc3) v1.1.3+5 (8e1e722c) | Apache-2.0, a derivative of liblc3 (Google's copyright), see [`LICENSE`](android/lc3-kotlin/LICENSE) and [`NOTICE`](android/lc3-kotlin/NOTICE) |
 | Gradle wrapper in [`android/lc3-kotlin`](android/lc3-kotlin) (`gradlew`, `gradlew.bat`, `gradle/wrapper/gradle-wrapper.jar`) | [Gradle](https://github.com/gradle/gradle) 8.13; `gradle-wrapper.jar` SHA-256 `81a82aaea5abcc8ff68b3dfcb58b3c3c429378efd98e7433460610fecd7ae45f`, Gradle's published checksum, and the wrapper checks the distribution's (`distributionSha256Sum`) | Apache-2.0, the Gradle authors' copyright, in the script headers |
+| [`beken/components/aitoy_ui/ait_font.c`](beken/components/aitoy_ui/ait_font.c) | [Montserrat](https://github.com/JulietaUla/Montserrat) 6.002 Medium and SemiBold, subsets for the AI Toy's eyes, and [Material Icons](https://github.com/google/material-design-icons) `bluetooth`, `volume_off`, `bolt`, `link`, `check` and `power_settings_new`, generated by [`beken/tools/gen_ait_glyphs.py`](beken/tools/gen_ait_glyphs.py), which names each input file and its SHA-256 | Montserrat: SIL Open Font License 1.1, see [`montserrat-ofl.txt`](esp32/licenses/montserrat-ofl.txt); Material Icons: Apache-2.0 |
+| [`beken/components/mg_wifi/mg_wifi_ca.c`](beken/components/mg_wifi/mg_wifi_ca.c) | 32 root certificates from [Mozilla's CA certificate store](https://wiki.mozilla.org/CA), generated by [`beken/tools/gen_ca_bundle.py`](beken/tools/gen_ca_bundle.py) | MPL-2.0 |
+| [`beken/components/aitoy_ui/ait_cam_icon.c`](beken/components/aitoy_ui/ait_cam_icon.c) | [Material Icons](https://github.com/google/material-design-icons) `photo_camera`, generated by [`beken/tools/gen_ait_glyphs.py`](beken/tools/gen_ait_glyphs.py) | Apache-2.0 |
 | [`xplat/mg_link_setup/third_party/micro-ecc`](xplat/mg_link_setup/third_party/micro-ecc) | [kmackay/micro-ecc](https://github.com/kmackay/micro-ecc) at `541b3a78`, P-256 files only (see its README) | BSD-2-Clause, Kenneth MacKay's copyright, see [`LICENSE.txt`](xplat/mg_link_setup/third_party/micro-ecc/LICENSE.txt) |
 
 Dependencies fetched at build time are under their own licenses: ESP-IDF
-components (into `esp32/managed_components/`), and the simulator's LVGL and
-SDL (listed in [`esp32/simulator/THIRD_PARTY.md`](esp32/simulator/THIRD_PARTY.md)).
+components (into `esp32/managed_components/`), the simulator's LVGL and
+SDL (listed in [`esp32/simulator/THIRD_PARTY.md`](esp32/simulator/THIRD_PARTY.md)),
+and Beken's Armino SDK, AI solution and xPack Arm toolchain for the Beken SDK
+([`beken/tools/fetch_sdk.sh`](beken/tools/fetch_sdk.sh): the SDK and solution are
+Apache-2.0 and include Beken's Wi-Fi, Bluetooth and PHY libraries as binaries;
+the script applies four fixes of ours: to the SDK's USB device port, CherryUSB's
+MUSB port (Apache-2.0, under its own copyright),
+[`beken/tools/sdk_usb_ep0.patch`](beken/tools/sdk_usb_ep0.patch); to its
+camera driver, Beken's `bk_dvp.c` (Apache-2.0),
+[`beken/tools/sdk_camera_close.patch`](beken/tools/sdk_camera_close.patch); and
+to its Wi-Fi station, Beken's `wifi_v2.c` (Apache-2.0) and its wpa_supplicant's
+`config_none.c` (BSD, under its own copyright),
+[`beken/tools/sdk_wifi_sae_only.patch`](beken/tools/sdk_wifi_sae_only.patch); and
+to its lwIP's `icmp.c` (BSD, under its own copyright),
+[`beken/tools/sdk_lwip_icmp_quote.patch`](beken/tools/sdk_lwip_icmp_quote.patch)).
 
 The Apache License does not cover the [Jollybot avatar](esp32/avatar).
 

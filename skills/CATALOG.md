@@ -1,6 +1,6 @@
 # Skill Catalog
 
-65 active skills: 63 device/family skills, one shared Google Cast skill, and one Linux wake-word setup skill.
+69 active skills: 67 device/family skills, one shared Google Cast skill, and one Linux wake-word setup skill.
 Use the matching device skill for model compatibility, setup, safety and supported operations.
 
 ## Gadget setup
@@ -55,7 +55,8 @@ Use the matching device skill for model compatibility, setup, safety and support
 - [Dyson HP04](gadget-dyson-pure-hot-cool-hp04/SKILL.md) — local status and supported fan/heating controls.
 - [Miele G 7566](gadget-miele-g7566-dishwasher/SKILL.md) — local status; commands only if supported and permitted.
 - [Moonraker 3D printers](gadget-moonraker-3d-printers/SKILL.md) — existing-service status and print/job controls.
-- [Bambu Lab printers](gadget-bambu-lab-printers/SKILL.md) — local status, filament, P2S chamber-camera snapshots and monitoring, and owner-approved prints in Developer Mode.
+- [Bambu Lab printers](gadget-bambu-lab-printers/SKILL.md) — local status, filament, chamber-camera snapshots and monitoring (P2S video, P1/A1 stills), FTPS file listing and download, and owner-approved prints in Developer Mode.
+- [Anycubic Kobra X](gadget-anycubic-kobra-x/SKILL.md) — read-only job status, temperatures, filament and camera snapshots in LAN mode, from a Linux gadget.
 - [HomeWhiz laundry](gadget-homewhiz-laundry/SKILL.md) — cloud only; needs internet and a HomeWhiz account: washer and dryer cycle state, read-only.
 - [Pentair IntelliCenter](gadget-pentair-intellicenter/SKILL.md) — read-only pool and spa status over the controller's local TCP interface: temperatures, heating, pumps, freeze protection and chemistry.
 - [VeSync purifiers](gadget-vesync-purifier/SKILL.md) — cloud only; needs internet and a VeSync account: Levoit purifier power, mode, fan level and filter life, guarded per exact model.
@@ -65,6 +66,7 @@ Use the matching device skill for model compatibility, setup, safety and support
 - [iRobot Roomba / Braava](gadget-irobot-roomba-braava/SKILL.md) — compatible local status and cleaning commands.
 - [Roborock](gadget-roborock-vacuums/SKILL.md) — compatible encrypted local TCP control.
 - [eufy RoboVac, Tuya models](gadget-eufy-robovac-tuya/SKILL.md) — mapped local commands; not AIOT/X10.
+- [Dreame vacuums](gadget-dreame-vacuums/SKILL.md) — cloud only; needs internet and a Dreamehome account: status, start/pause/dock, suction, mode and room cleaning; water level is read-only on self-wash-base models.
 
 ## Gateways and firmware families
 
@@ -79,6 +81,7 @@ Use the matching device skill for model compatibility, setup, safety and support
 - [WeatherXM WG1200](gadget-weatherxm-wg1200/SKILL.md) — outdoor LoRa weather telemetry, indoor pressure, sky-camera checks and 480x480 display cards.
 - [Tuya cloud devices](gadget-tuya-cloud-devices/SKILL.md) — cloud only; needs internet and a Tuya end-user API key: status, confirmed control, weather, stats and snapshots.
 - [SinricPro cloud devices](gadget-sinricpro-cloud-devices/SKILL.md) — cloud only; needs internet and a SinricPro API key: state, actions, scenes and schedules.
+- [Xiaomi Mijia cloud devices](gadget-xiaomi-mijia-cloud-devices/SKILL.md) — cloud only; needs internet, a Linux Home Link and a mainland China Mi Home account: status, capped changes with confirmation codes, scenes; locks status-only.
 
 ## Read-only network and camera access
 
@@ -94,3 +97,7 @@ Use the matching device skill for model compatibility, setup, safety and support
 - [Tesla](gadget-tesla/SKILL.md) — self-hosted status, drive/charge history and efficiency analytics via Fleet API, TeslaMate and Fleet Telemetry; read-only by default.
 - [Google Nest Thermostats](gadget-google-nest-thermostats/SKILL.md) — temperature and setpoints via a Smart Device Management bridge.
 - [VeSync humidifier](gadget-vesync-humidifier/SKILL.md) — cloud only; needs internet and a VeSync account: Levoit humidifier state and control.
+
+## Health and wearables
+
+- [Garmin Connect Personal API](gadget-garmin-personal-api/SKILL.md) — cloud only; needs internet and a Garmin Personal API key: read-only activities, sleep, HRV, Body Battery, stress, steps and other health metrics.

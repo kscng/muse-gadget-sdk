@@ -108,6 +108,7 @@ class Outcome(enum.Enum):
     CLOSED = "closed"               # connection ended; reconnect normally
     AUTH_REJECTED = "auth_rejected"  # edge refused the VM bearer; re-fetch VMs
     FORBIDDEN = "forbidden"         # authenticated but not allowed right now
+    UNREACHABLE = "unreachable"     # the edge couldn't reach the VM (asleep, say); wake it
     UNPAIRED = "unpaired"           # the Muse removed this device
     STOPPED = "stopped"
 
@@ -154,19 +155,33 @@ def encode_message(obj: dict) -> bytes:
 class MessageDecoder:
     """Splits the control stream into length-prefixed JSON messages.
 
-    A message may span body chunks, so bytes are buffered until complete.
+    A message may span body chunks, so bytes are buffered until complete. A
+    framing error (a length over ``MAX_INBOUND_MESSAGE``) never loses the
+    complete messages before it: ``feed()`` returns them, and the error raises
+    from the next ``feed()`` or ``check()`` (at once when there were none).
     """
 
     def __init__(self) -> None:
         self._buf = bytearray()
+        self._error: ValueError | None = None
+
+    def check(self) -> None:
+        """Raise the framing error the messages ``feed()`` last returned came before, if any."""
+        if self._error is not None:
+            raise self._error
 
     def feed(self, data: bytes) -> list[dict]:
+        self.check()
         self._buf += data
         messages = []
         while len(self._buf) >= 4:
             (length,) = struct.unpack_from("<I", self._buf)
             if length > MAX_INBOUND_MESSAGE:
-                raise ValueError(f"inbound message too large: {length}")
+                self._error = ValueError(f"inbound message too large: {length}")
+                self._buf.clear()
+                if not messages:
+                    self.check()
+                break
             if len(self._buf) < 4 + length:
                 break
             raw = bytes(self._buf[4:4 + length])
@@ -233,8 +248,14 @@ class LinkSession:
         app_id: str | None = None,
         register_device: bool = True,
         owner_guard: Callable[[], bool] | None = None,
+        on_unpaired: Callable[[], None] | None = None,
+        on_registered: Callable[[], None] | None = None,
     ) -> None:
         self._url = noise_url(noise_host, vm_id, app_id)
+        # Called as soon as the Muse says it removed the device, before the
+        # session winds down (commands already admitted may still be queued).
+        self._on_unpaired = on_unpaired
+        self._on_registered = on_registered
         self._register_device = register_device
         # Whether the pairing this session runs with is still the saved one (Service, voice-call): asked under the send
         # lock right before anything is encrypted, and in the worker thread right before a command Muse sent starts.
@@ -280,6 +301,9 @@ class LinkSession:
             except _UpgradeRejected as rejected:
                 log.warning("VM refused connection: HTTP %d", rejected.status)
                 return Outcome.AUTH_REJECTED if rejected.status == 401 else Outcome.FORBIDDEN
+            except _VmUnreachable as unreachable:
+                log.warning("could not reach the VM: HTTP %d", unreachable.status)
+                return Outcome.UNREACHABLE
             self._ws = ws
             self._transport = await asyncio.wait_for(self._handshake(ws), HANDSHAKE_TIMEOUT_S)
             self._running = True
@@ -365,6 +389,11 @@ class LinkSession:
             status = exc.response.status_code
             if status in (401, 403):
                 raise _UpgradeRejected(status) from None
+            # A 502, 503 or 504 from the edge: it couldn't reach the VM. A
+            # suspended VM has no route until something wakes it. Any other
+            # 5xx (a 500, say) is the edge's own trouble, which no wake fixes.
+            if status in (502, 503, 504):
+                raise _VmUnreachable(status) from None
             raise
 
     async def _handshake(self, ws) -> NoiseTransport:
@@ -862,6 +891,7 @@ class LinkSession:
                 outcome = self._handle(message)
                 if outcome is not None:
                     return outcome
+            decoder.check()   # a framing error after them still ends the session
             if ended:
                 log.info("control stream ended by VM")
                 return Outcome.CLOSED
@@ -879,6 +909,8 @@ class LinkSession:
                 self.registered.set()
                 log.info("registered with the Muse")
                 if first:
+                    if self._on_registered is not None:
+                        self._on_registered()
                     task = asyncio.ensure_future(self._read_muse_name())
                     self._tasks.add(task)
                     task.add_done_callback(self._tasks.discard)
@@ -887,6 +919,11 @@ class LinkSession:
         event = message.get("event")
         if event in ("link.unpaired", "node.unpaired"):
             log.warning("the Muse removed this device")
+            if self._on_unpaired is not None:
+                try:
+                    self._on_unpaired()
+                except Exception as exc:  # noqa: BLE001 - the session still ends as unpaired
+                    log.warning("couldn't act on the unpair at once (%s)", type(exc).__name__)
             return Outcome.UNPAIRED
         if message.get("method") == "link.invoke":
             task = asyncio.ensure_future(self._invoke(message))
@@ -1200,6 +1237,12 @@ def _owned_connection(owned: Callable[[], bool]):
 
 
 class _UpgradeRejected(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
+
+
+class _VmUnreachable(Exception):
     def __init__(self, status: int) -> None:
         super().__init__(status)
         self.status = status

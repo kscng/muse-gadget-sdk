@@ -15,7 +15,10 @@
 import asyncio
 import json
 import logging
+import os
 import wave
+
+import pytest
 
 from musegadget import cli, config, identity, muse_api
 from musegadget.link_client import LinkSession
@@ -24,7 +27,8 @@ from test_streaming import chunk, response
 from test_voice_call import TONE, cavd, line
 
 
-def test_cli_uses_host_pairing_exact_vm_and_noise_upgrade_app_id(tmp_path, monkeypatch, capsys, caplog):
+@pytest.mark.parametrize("mic_stats", [False, True])
+def test_cli_uses_host_pairing_exact_vm_and_noise_upgrade_app_id(tmp_path, monkeypatch, capsys, caplog, mic_stats):
     monkeypatch.setenv(config.STATE_DIR_ENV, str(tmp_path / "state"))
     # A development pairing's own hosts (test_server_hosts.py has the default).
     monkeypatch.setenv(config.CUSTOM_SERVER_HOSTS_ENV, "1")
@@ -73,19 +77,67 @@ def test_cli_uses_host_pairing_exact_vm_and_noise_upgrade_app_id(tmp_path, monke
     with wave.open(str(in_wav), "wb") as wav:
         wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
         wav.writeframes(TONE)
-    assert cli.main(["-v", "voice-call", "--vm-id", "target", "--app-id", "1234",
-                     "--in-wav", str(in_wav), "--out-wav", str(out_wav)]) == 0
+    args = ["-v", "voice-call", "--vm-id", "target", "--app-id", "1234",
+            "--in-wav", str(in_wav), "--out-wav", str(out_wav)]
+    if mic_stats:
+        args += ["--mic-stats", "--mic-threshold", "2000"]
+    assert cli.main(args) == 0
     assert calls[0] == ("wss://noise.example/v1/noise?vm_id=target&app_id=1234", "synthetic-vm-token")
     assert calls[1].done() and calls[1].exception() is None
     assert (config.state_dir() / config.PAIRING_FILE).read_bytes() == original_pairing
-    text = capsys.readouterr().out + caplog.text
+    out = capsys.readouterr().out
+    if mic_stats:
+        assert "0.040 s sent" in out and "0.040 s muted" in out and "100.0%" in out
+        assert "1 frame(s) below threshold" in out
+    else:
+        assert "Mic:" not in out
+    text = out + caplog.text
     assert "synthetic-device-token" not in text and "synthetic-vm-token" not in text
     assert logging.getLogger("websockets").level >= logging.WARNING
 
 
-def test_a_call_sends_nothing_more_once_its_pairing_is_gone(tmp_path, monkeypatch):
+def test_cli_refuses_a_pairing_the_muse_removed(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(config.STATE_DIR_ENV, str(tmp_path / "state"))
+    pairing = {"access_token": "synthetic", "refresh_token": "r", "access_token_saved_at": 1,
+               "node_id": "gadget-000001"}
+    config.save_json(config.PAIRING_FILE, pairing)
+    config.mark_rejected(pairing)
+    fetched = []
+    monkeypatch.setattr(muse_api, "fetch_vms_with_status", lambda *a: fetched.append(a) or ([], 200))
+    in_wav = tmp_path / "in.wav"
+    with wave.open(str(in_wav), "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+    assert cli.main(["voice-call", "--vm-id", "vm", "--in-wav", str(in_wav),
+                     "--out-wav", str(tmp_path / "out.wav")]) == 1
+    assert "The Muse removed this device" in capsys.readouterr().err
+    assert not fetched
+
+
+def test_cli_refuses_an_access_only_pairing_whose_removal_mark_can_t_be_read(tmp_path, monkeypatch, capsys):
+    if os.geteuid() == 0:
+        pytest.skip("root reads any file")
+    monkeypatch.setenv(config.STATE_DIR_ENV, str(tmp_path / "state"))
+    config.save_json(config.PAIRING_FILE, {"access_token": "synthetic", "node_id": "gadget-000001"})
+    mark = tmp_path / "state" / config.REJECTED_FILE
+    mark.write_text("{}")
+    mark.chmod(0)
+    fetched = []
+    monkeypatch.setattr(muse_api, "fetch_vms_with_status", lambda *a: fetched.append(a) or ([], 200))
+    in_wav = tmp_path / "in.wav"
+    with wave.open(str(in_wav), "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+    assert cli.main(["voice-call", "--vm-id", "vm", "--in-wav", str(in_wav),
+                     "--out-wav", str(tmp_path / "out.wav")]) == 1
+    assert "Couldn't read" in capsys.readouterr().err
+    assert not fetched
+
+
+@pytest.mark.parametrize("gone", ["unpaired", "removed", "removal_unclear"])
+def test_a_call_sends_nothing_more_once_its_pairing_is_gone(tmp_path, monkeypatch, gone):
     # Unpaired from another process mid-call: no more audio, and no end-call, reaches the old owner's Muse; the
-    # command ends. The VM is named by its URL's first label (no vm_id), as a session names it.
+    # command ends. The VM is named by its URL's first label (no vm_id), as a session names it. The same once the
+    # Muse removed it (its mark, the pairing's file still there: its cleanup under way or cut short), or once that
+    # mark can't be read.
     monkeypatch.setenv(config.STATE_DIR_ENV, str(tmp_path / "state"))
     monkeypatch.setenv(config.CUSTOM_SERVER_HOSTS_ENV, "1")
     ident = identity.load_or_create()
@@ -108,7 +160,12 @@ def test_a_call_sends_nothing_more_once_its_pairing_is_gone(tmp_path, monkeypatc
             await response(vm, media.stream_id, line({"type": "hatch.voice.session",
                            "call_id": start["call_id"], "session_id": "synthetic-session"}))
             assert json.loads((await vm.next_frame()).value.data)["type"] == "input_audio_buffer.append"
-            config.forget_owner()   # `musegadget unpair`
+            if gone == "unpaired":
+                config.forget_owner()   # `musegadget unpair`
+            elif gone == "removed":
+                assert config.mark_rejected(config.load_json(config.PAIRING_FILE))
+            else:
+                (tmp_path / "state" / config.REJECTED_FILE).write_text("{")
             while True:
                 try:
                     frame = await asyncio.wait_for(vm.next_frame(), 1)
@@ -308,9 +365,29 @@ def test_a_video_call_sends_no_more_audio_once_its_pairing_is_gone(tmp_path, mon
     assert not any(getattr(f.value, "path", "") == "/voice/end-call" for f in seen["frames"])
 
 
-def test_cli_reports_a_missing_video_player_before_calling(tmp_path, monkeypatch, capsys):
-    import pytest
+@pytest.mark.parametrize("threshold", ["-1", "32768"])
+def test_cli_rejects_out_of_range_mic_threshold_before_dispatch(threshold, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "cmd_voice_call", lambda args: pytest.fail("started voice call"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["voice-call", "--vm-id", "target", "--live", "--mic-threshold", threshold])
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "--mic-threshold" in error and "32767" in error
 
+
+@pytest.mark.parametrize("threshold", [0, 32767])
+def test_cli_accepts_mic_threshold_limits(threshold, monkeypatch):
+    monkeypatch.setattr(cli, "cmd_voice_call", lambda args: args.mic_threshold)
+    assert cli.main(["voice-call", "--vm-id", "target", "--live", "--mic-threshold", str(threshold)]) == threshold
+
+
+def test_cli_rejects_mic_stats_for_video(capsys):
+    assert cli.main(["voice-call", "--vm-id", "target", "--live", "--mic-stats", "--video-out", "-"]) == 2
+    output = capsys.readouterr()
+    assert "--mic-stats" in output.err and not output.out
+
+
+def test_cli_reports_a_missing_video_player_before_calling(tmp_path, monkeypatch, capsys):
     from musegadget.rtc import opus
 
     monkeypatch.setattr(opus, "_opus", lambda: None)
@@ -324,8 +401,6 @@ def test_cli_reports_a_missing_video_player_before_calling(tmp_path, monkeypatch
 
 
 def test_cli_reports_missing_libopus_before_calling(tmp_path, monkeypatch, capsys):
-    import pytest
-
     from musegadget.rtc import opus
 
     def missing():
@@ -341,8 +416,6 @@ def test_cli_reports_missing_libopus_before_calling(tmp_path, monkeypatch, capsy
 
 def test_cli_refuses_video_outputs_that_would_destroy_audio_or_cannot_run(tmp_path, monkeypatch, capsys):
     import os
-
-    import pytest
 
     from musegadget.rtc import opus
 

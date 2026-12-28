@@ -29,8 +29,14 @@ CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
-# The RGB panel and I2S DMA leave little internal RAM: setup task stacks go
-# to PSRAM, safe with code and read-only data there.
+# The RGB panel and I2S DMA leave little internal RAM: setup task stacks and
+# NimBLE host memory go to PSRAM (safe with code and read-only data there),
+# and Wi-Fi keeps fewer static TX buffers in internal RAM.
 CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
+# The RGB panel continuously scans its PSRAM frame buffer.
+CONFIG_LCD_RGB_RESTART_IN_VSYNC=y

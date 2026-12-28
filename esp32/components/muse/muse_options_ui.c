@@ -42,9 +42,17 @@ static void open_options(lv_event_t *e)
     muse_state_poke();
 }
 
-static void outside_clicked(lv_event_t *e)
+/* A tap on the dimmed area outside the panel folds the picker to its Options control, for the question shown
+ * when the finger went down: a question that came up since keeps its picker open at the lift. */
+static uint32_t s_outside_press_generation;
+static void outside_touch(lv_event_t *e)
 {
     if (lv_event_get_target(e) != s_overlay) return;
+    if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+        s_outside_press_generation = s_view->generation;
+        return;
+    }
+    if (s_view->generation != s_outside_press_generation) return;
     s_expanded = false;
     muse_state_poke();
 }
@@ -82,6 +90,9 @@ static lv_obj_t *label(lv_obj_t *parent, const char *text)
     lv_obj_set_width(obj, lv_pct(100));
     lv_label_set_long_mode(obj, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_font(obj, s_font, 0);
+#if CONFIG_MUSE_CJK_FONT_24
+    lv_obj_set_style_text_line_space(obj, 4, 0);   /* 24 px captions on 28 px lines */
+#endif
     muse_theme_set_style_text_color(obj, lv_color_hex(0xf0edf8), 0);
     return obj;
 }
@@ -92,7 +103,11 @@ void muse_options_ui_start(int width, int height, bool round, const lv_font_t *f
     if (!s_view) return;
     s_font = font;
     s_open = lv_button_create(lv_layer_top());
+#if CONFIG_MUSE_CJK_FONT_24
+    lv_obj_set_size(s_open, LV_SIZE_CONTENT, 48);
+#else
     lv_obj_set_size(s_open, LV_SIZE_CONTENT, 36);
+#endif
     lv_obj_align(s_open, LV_ALIGN_TOP_MID, 0, height > 300 ? 54 : 22);
     lv_obj_add_event_cb(s_open, open_options, LV_EVENT_CLICKED, NULL);
     lv_obj_set_style_bg_opa(s_open, LV_OPA_TRANSP, 0);
@@ -112,7 +127,8 @@ void muse_options_ui_start(int width, int height, bool round, const lv_font_t *f
     muse_theme_set_style_bg_color(s_overlay, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_overlay, LV_OPA_70, 0);
     lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_event_cb(s_overlay, outside_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_overlay, outside_touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_overlay, outside_touch, LV_EVENT_CLICKED, NULL);
     lv_obj_remove_flag(s_overlay, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
     s_panel = lv_obj_create(s_overlay);
     int panel_w = width * 78 / 100, panel_h = height * 72 / 100;
@@ -162,7 +178,11 @@ void muse_options_ui_tick(bool available)
                 lv_obj_t *button = lv_button_create(s_panel);
                 lv_obj_set_width(button, lv_pct(100));
                 lv_obj_set_height(button, LV_SIZE_CONTENT);
+#if CONFIG_MUSE_CJK_FONT_24
+                lv_obj_set_style_min_height(button, 56, 0);
+#else
                 lv_obj_set_style_min_height(button, 44, 0);
+#endif
                 muse_theme_set_style_bg_color(button, lv_color_hex(i == s_view->selected ? 0x67508e : 0x302642), 0);
                 label(button, s_view->labels[i]);
                 lv_obj_add_event_cb(button, select_option, LV_EVENT_ALL, (void *)(intptr_t)i);

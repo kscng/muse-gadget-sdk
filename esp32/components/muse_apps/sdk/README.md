@@ -25,7 +25,7 @@ sensors and other devices.
 
 ## The API
 
-Version 1.3, a draft. `api/api.json` defines it, and everything else is
+Version 1.5, a draft. `api/api.json` defines it, and everything else is
 generated from it (`api/README.md` has the design):
 
 - `gadget.h`, here: what apps include, every function, event and constant
@@ -70,7 +70,7 @@ that the physical gadget lacks a screen or sensors.
 
 ## The examples
 
-| App | |
+| App | What it does |
 |---|---|
 | `examples/hello.c` (1.3 KB built) | A greeting, a spinner and a seconds count; a tap or a button changes the colour. The starting point `MUSE.md` gives Muse |
 | `examples/stopwatch.c` (5 KB) | A big label in a ring that fills each minute; a tap or the talk button starts and stops it, the second button (or one on screen) takes laps and resets. It blinks while paused, and laps slide in |
@@ -81,6 +81,7 @@ that the physical gadget lacks a screen or sensors.
 | `examples/dashboard.c` (3 KB) | The battery, a motion chart from the accelerometer, a soil probe if there is one, Muse's latest reply, and a count kept between runs |
 | `examples/canvas_effects.c` | Canvas cards with rounded borders, gradients and shadows, reusing a shared style |
 | `examples/orientation_test.c` | Roll, pitch and yaw from the `orientation` device, the held pose from `accel` events, and the sample rate received |
+| `examples/whoopie.c` (4 KB) | A whoopie cushion: a tap or the talk button squashes it, puffs of air escape and it plays `pfft.raw` from its folder with `snd_play` (`MUSE.md`'s Sound says how to make one) |
 | `examples/capacitive_touch_test.c` | The `capacitive_touch` device: the live slider position from pad A (0 %) to pad B (100 %), and each pad press, release and swipe as it arrives |
 
 ### Timer
@@ -110,10 +111,11 @@ and does not change apps-off builds.
 
 `build.py` compiles with [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases)
 (set `WASI_SDK`), or with Zig's clang from the `ziglang` package of the Python
-that runs it:
+that runs it, ziglang 0.17.1 exactly (`zig.txt` pins it with its wheels' hashes,
+so the same source makes the same app byte for byte):
 
 ```sh
-python3 -m venv ~/gadget-venv && ~/gadget-venv/bin/pip install ziglang
+python3 -m venv ~/gadget-venv && ~/gadget-venv/bin/pip install --require-hashes -r components/muse_apps/sdk/zig.txt
 ~/gadget-venv/bin/python components/muse_apps/sdk/build.py components/muse_apps/sdk/examples/stopwatch.c      # -> stopwatch.wasm
 ~/gadget-venv/bin/python components/muse_apps/sdk/build.py ~/my-apps/clock       # a folder's .c files -> clock/app.wasm
 ```
@@ -138,6 +140,8 @@ python3 tools/muse/app.py --api                  # fetch the full machine-readab
 python3 tools/muse/app.py --put workspace/gadgets/apps/stopwatch stopwatch.wasm
                                                   # or put it on the VM (paired board), if the
                                                   # VM takes writes from the gadget
+python3 tools/muse/app.py --put workspace/gadgets/apps/whoopie pfft.raw
+                                                  # and a file it reads beside it, by its name
 python3 tools/muse/app.py --vm workspace/gadgets/apps/stopwatch
                                                   # and run it from there, as app.run does
 python3 tools/muse/app.py --install-file stopwatch.wasm
@@ -158,7 +162,7 @@ python3 tools/muse/app.py --files                 # the gadget's files and the r
 Muse can't read this SDK, so send it `MUSE.md` once: a guide written for
 Muse, with `gadget.h`, `build.py` and `hello.c` inside it. Muse saves them in
 `~/gadget-sdk/` on its VM, installs a compiler there (Zig's clang, from
-`pip install ziglang`), asks the gadget what it has (`device.guide`), and builds
+`pip install ziglang==0.17.1`), asks the gadget what it has (`device.guide`), and builds
 and runs `hello.c` to check. Paste the file into the Muse app, or send it
 through a paired board:
 

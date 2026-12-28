@@ -88,6 +88,7 @@ static void usage(FILE *out, const char *argv0)
             "  ble_name=MuseGadget-M5SW-43A0E4 (the advertised name)\n"
             "  speaker=true|false brightness=10..100 advance=MILLISECONDS\n"
             "  image=RRGGBB|hide  (a test picture drawn through muse_ui_image_*)\n"
+            "  sound=true|false   (Muse's sound.play clip playing: the home's sound icon)\n"
             "  bench.out=true|false (the bench switch on for the central: \"Bench\" in the top row)\n"
             "  talk=both|screen|button (Settings > Talk)\n"
             "  call=true|false    (a Wi-Fi voice call: muse_voice_in_call, muted reply captions)\n"
@@ -101,7 +102,8 @@ static void usage(FILE *out, const char *argv0)
             "  press=NAME         (a tap on a named control: about.fw, developer, dev.switch,\n"
             "                      dev.tests, tests.vibration, vib.pulse<MS>, vib.<preset>,\n"
             "                      vib.stop, vib.minus, vib.plus, watchface, face.pixel,\n"
-            "                      face.avatar, face.size)\n"
+            "                      face.avatar, face.size, rot.0-rot.3, rot.confirm, link.reset)\n"
+            "  hold=NAME          (a finger down on a named control, left down until stroke=up)\n"
             "  where=NAME         (where a named control is: @where NAME x,y)\n"
             "  show=NAME          (the named control scrolled into view)\n"
             "  key=any            (a hardware key: stops a vibration test)\n"
@@ -763,9 +765,11 @@ static bool apply_setting(const char *key, const char *value, bool real_time)
         return true;
     }
     if (!strcmp(key, "options")) {
+        /* Each entry is a question of its own message, as Muse sends them: one folded doesn't swallow the next. */
+        static unsigned questions;
         muse_options_t q = { .selected = -1 };
         snprintf(q.widget_id, sizeof(q.widget_id), "sim-options");
-        snprintf(q.message_id, sizeof(q.message_id), "sim-message");
+        snprintf(q.message_id, sizeof(q.message_id), "sim-message-%u", ++questions);
         snprintf(q.question, sizeof(q.question), "Which lunch would you like?");
         const char *p = value;
         while (*p && q.count < MUSE_OPTIONS_MAX) {
@@ -864,6 +868,10 @@ static bool apply_setting(const char *key, const char *value, bool real_time)
     }
     if (!strcmp(key, "speaker") && parse_bool(value, &flag)) {
         sim_services_set_speaker(flag);
+        return true;
+    }
+    if (!strcmp(key, "sound") && parse_bool(value, &flag)) {
+        sim_services_set_sound(flag);
         return true;
     }
     if (!strcmp(key, "brightness") && parse_long(value, 10, 100, &number)) {
@@ -997,6 +1005,19 @@ static bool apply_setting(const char *key, const char *value, bool real_time)
         printf("@press %s\n", value);
         tap((a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2, real_time);
         return true;
+    }
+    if (!strcmp(key, "hold")) {   /* hold=NAME: a finger down on a named control, left there until stroke=up */
+        lv_obj_t *o = muse_settings_ui_find(value);
+        if (!o) {
+            printf("@hold %s: not on the screen now\n", value);
+            return true;
+        }
+        lv_area_t a;
+        lv_obj_get_coords(o, &a);
+        char at[32];
+        snprintf(at, sizeof(at), "%d,%d", (int)(a.x1 + a.x2) / 2, (int)(a.y1 + a.y2) / 2);
+        printf("@hold %s\n", value);
+        return stroke(at, real_time);
     }
     if (!strcmp(key, "where")) {   /* where=NAME: a named control's center, scrolled into view, untouched */
         lv_obj_t *o = muse_settings_ui_find(value);

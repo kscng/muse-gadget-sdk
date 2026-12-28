@@ -555,7 +555,7 @@ class SameConfiguration(unittest.TestCase):
             (self.root / "devices" / f"sdkconfig.muse-x-{overlay}").touch()   # board x has every overlay
         cases = [{n: "1" for n, on in zip(names, bits) if on} for bits in itertools.product((0, 1), repeat=len(names))]
         cases += [{n: v} for n in names for v in ("0", "")]
-        script = ("set -u\nb() {\nB=build-muse-x; profile=x; board=x\n" + code + 'echo "$B"\n}\n'
+        script = ("set -u\nb() {\nB=build-muse-x; profile=x; board=x; target=esp32s3\n" + code + 'echo "$B"\n}\n'
                   f"while read -r line; do (unset {' '.join(names)}; for a in $line; do export \"$a\"; done; b) "
                   "2>/dev/null || echo -; done\n")
         lines = "".join(" ".join(f"{k}={v}" for k, v in env.items()) + "\n" for env in cases)

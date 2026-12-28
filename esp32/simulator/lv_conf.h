@@ -68,6 +68,10 @@
 #define LV_FONT_UNSCII_8 1
 #define LV_FONT_UNSCII_16 1
 #define LV_FONT_DEFAULT &lv_font_montserrat_20
+/* The ESP-Mosaico's 24 px Korean caption font (CONFIG_MUSE_CJK_FONT_24, which
+ * selects it there) needs the large format's bitmap offsets; every font reads
+ * the same in it. */
+#define LV_FONT_FMT_TXT_LARGE 1
 
 #define LV_USE_THEME_DEFAULT 1
 #define LV_THEME_DEFAULT_DARK 1

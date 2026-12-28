@@ -16,7 +16,7 @@
 # Install the Linux Device SDK.
 #
 #   curl -fsSL <url>/install.sh | bash
-#   bash install.sh [--from SOURCE] [--run-as USER] [--sdk-token TOKEN] [--yes] [--no-pair]
+#   bash install.sh [--from SOURCE] [--run-as USER] [--sdk-token TOKEN] [--yes] [--no-pair] [--no-bluez-config]
 #                   [--proxy URL [--no-proxy HOSTS]]
 #   bash install.sh --uninstall [--purge]
 #
@@ -37,6 +37,7 @@ BLUEZ_DROPIN="/etc/systemd/system/bluetooth.service.d/zz-musegadget.conf"
 BLUEZ_CONFD="/etc/conf.d/bluetooth"
 BLUEZ_DINIT="/etc/dinit.d/bluetoothd"
 BLUEZ_DINIT_SYSTEM="/usr/lib/dinit.d/bluetoothd"
+RFKILL_DIR="/sys/class/rfkill"
 DOAS_CONF="/etc/doas.conf"
 OPENRC_UNIT="/etc/init.d/musegadget"
 DINIT_UNIT="/etc/dinit.d/musegadget"
@@ -49,7 +50,7 @@ PROXY_ENV="$PROXY_DIR/proxy.env"
 # On OpenRC there are no drop-ins: the service's own conf.d file, which
 # openrc-run sources before starting it, holds the proxy instead.
 PROXY_CONFD="/etc/conf.d/musegadget"
-DEFAULT_SOURCE="git+https://github.com/facebookincubator/muse-gadget-sdk@main#subdirectory=linux"
+DEFAULT_SOURCE="git+https://github.com/meta/muse-gadget-sdk@main#subdirectory=linux"
 APT_PACKAGES=(bluez python3 python3-dbus python3-gi python3-cryptography curl ca-certificates)
 ARCH_PACKAGES=(bluez python python-dbus python-gobject python-cryptography curl ca-certificates)
 FEDORA_PACKAGES=(bluez python3 python3-dbus python3-gobject python3-cryptography curl ca-certificates)
@@ -122,6 +123,7 @@ Usage: install.sh [options]
                     interactive install prompts securely. Saved, readable
                     only by root, in $STATE_DIR/sdk_token.
   --yes             Don't ask for confirmation.
+  --no-bluez-config Skip the BlueZ MTU and battery plugin changes.
   --no-pair         Install without opening Bluetooth pairing.
   --proxy URL       Reach the internet through this HTTP proxy, given as
                     http://[user:password@]host:port. This installer uses it,
@@ -131,6 +133,7 @@ Usage: install.sh [options]
                     as in no_proxy.
   --uninstall       Remove musegadget. Keeps the device identity and pairing
                     in $STATE_DIR unless --purge is also given.
+  --purge           Remove the device identity and pairing. Requires --uninstall.
   -h, --help        Show this help.
 EOF
 }
@@ -234,12 +237,18 @@ plain_value() {
 # error, which the service logs, shows the whole URL with any password. The
 # port is required: without one, urllib uses 443 and websockets 80.
 valid_proxy() {
-    local rest="${1#http://}" port
+    local rest="${1#http://}" host port
     case "$1" in http://?*) ;; *) return 1 ;; esac
     rest="${rest%/}"
     case "$rest" in ""|*/*|*\?*|*\#*) return 1 ;; esac
+    rest="${rest##*@}"
+    host="${rest%:*}"
+    case "$host" in ""|"[]") return 1 ;; esac
     port="${rest##*:}"
     case "$port" in "$rest"|""|*[!0-9]*) return 1 ;; esac
+    # Ignore leading zeros before bounding the length and doing arithmetic.
+    port="${port#"${port%%[!0]*}"}"
+    [ -n "$port" ] && [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || return 1
     plain_value "$1"
 }
 
@@ -451,7 +460,7 @@ choose_account() {
     fi
     id "$RUN_AS" >/dev/null 2>&1 || die "account '$RUN_AS' does not exist."
 
-    local admin="" doas_conf
+    local admin=0 doas_conf
     pick_elevate
     if [ "$ELEVATE" = doas ]; then
         # doas has no list mode; its config names who may elevate, by
@@ -462,12 +471,15 @@ choose_account() {
             { grep -qE '^[[:space:]]*permit[[:space:]][^#]*\b'"$RUN_AS"'\b' <<<"$doas_conf" ||
               { id -nG "$RUN_AS" | tr ' ' '\n' | grep -qx wheel &&
                 grep -qE '^[[:space:]]*permit[[:space:]][^#]*:wheel\b' <<<"$doas_conf"; }; }; then
-            admin=" This account has administrator (doas) rights, so your Muse will be able to do anything on this machine, including reading the device's own credentials."
+            admin=1
         fi
     elif as_root sudo -n -l -U "$RUN_AS" 2>/dev/null | grep -qE '\(ALL( : ALL)?\) (NOPASSWD: )?ALL'; then
-        admin=" This account has administrator (sudo) rights, so your Muse will be able to do anything on this machine, including reading the device's own credentials."
+        admin=1
     fi
-    say "Your Muse will be able to run any command on this machine as '$RUN_AS', with that account's permissions.$admin"
+    say "Your Muse can run commands and read, write or delete files as '$RUN_AS', without asking each time."
+    if [ "$admin" = 1 ]; then
+        warn "This account has administrator privileges. Muse could take full control of this computer, with potentially irreversible consequences."
+    fi
     ask "Continue?" || die "cancelled. Rerun with --run-as to choose a different account."
 }
 
@@ -1206,6 +1218,13 @@ install_musegadget() {
     fi
     run_uv pip install --quiet --python "$new/bin/python" --require-hashes \
         -r "$(data_dir "$new")/requirements.lock"
+    # A package older than this installer (no config.pairing_state()) can't
+    # read what it relies on, such as a removal mark: refused before anything
+    # is replaced.
+    if ! as_root "$new/bin/python" -I -c 'import sys; from musegadget import config; sys.exit(0 if hasattr(config, "pairing_state") else 1)' 2>/dev/null; then
+        as_root rm -rf -- "$new"
+        die "this installer needs a package at least as new as itself; use the installer that came with that package."
+    fi
     remove_uv_tmp
     as_root rm -rf -- "$VENV"
     as_root mv -T -- "$new" "$VENV"
@@ -1248,29 +1267,51 @@ configure_bluez() {
     # so keep the negotiated MTU at 256, as the ESP32 firmware does.
     local result
     result="$(as_root python3 -I - "$BLUEZ_CONF" <<'EOF'
-import re, shutil, sys
+import os, re, shutil, sys, tempfile
 path = sys.argv[1]
 try:
     text = open(path).read()
 except FileNotFoundError:
     text = ""
-active = re.search(r"^\s*ExchangeMTU\s*=\s*(\d+)\s*$", text, re.M)
-if active and int(active.group(1)) <= 256:
-    print("unchanged"); sys.exit()
-line = "ExchangeMTU = 256"
-if active:
-    text = text[:active.start()] + line + text[active.end():]
-elif re.search(r"^\s*#\s*ExchangeMTU\s*=.*$", text, re.M):
-    text = re.sub(r"^\s*#\s*ExchangeMTU\s*=.*$", line, text, count=1, flags=re.M)
-elif re.search(r"^\[GATT\]\s*$", text, re.M):
-    text = re.sub(r"^\[GATT\]\s*$", "[GATT]\n" + line, text, count=1, flags=re.M)
+lines = text.splitlines(keepends=True)
+# BlueZ reads this with GKeyFile, which merges repeated groups: the last
+# ExchangeMTU in any [GATT] group is the one that counts.
+in_gatt = False
+header = active = commented = None
+for i, raw in enumerate(lines):
+    if raw.strip().startswith("["):
+        in_gatt = raw.strip() == "[GATT]"
+        if in_gatt:
+            header = i
+    elif in_gatt:
+        match = re.fullmatch(r"\s*ExchangeMTU\s*=\s*(\d+)\s*", raw)
+        if match:
+            active, value = i, int(match.group(1))
+        elif commented is None and re.match(r"\s*#\s*ExchangeMTU\s*=", raw):
+            commented = i
+line = "ExchangeMTU = 256\n"
+if header is None:
+    text = text.rstrip("\n") + ("\n\n" if text else "") + "[GATT]\n" + line
 else:
-    text = text.rstrip("\n") + ("\n\n" if text else "") + "[GATT]\n" + line + "\n"
-if text != "":
-    try:
-        shutil.copy2(path, path + ".pre-musegadget")
-    except FileNotFoundError:
-        pass
+    if active is not None:
+        if value <= 256:
+            print("unchanged"); sys.exit()
+        lines[active] = line
+    elif commented is not None:
+        lines[commented] = line
+    else:
+        lines[header] = lines[header].rstrip("\n") + "\n"
+        lines.insert(header + 1, line)
+    text = "".join(lines)
+backup = path + ".pre-musegadget"
+if os.path.isfile(path) and not os.path.lexists(backup):
+    # Publish a complete copy without replacing a backup from another run.
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path)) as tmp:
+        shutil.copy2(path, tmp.name)
+        try:
+            os.link(tmp.name, backup)
+        except FileExistsError:
+            pass
 open(path, "w").write(text)
 print("changed")
 EOF
@@ -1538,40 +1579,63 @@ install_service() {
     fi
 }
 
+# A desktop image can start with Bluetooth soft-blocked (rfkill), and BlueZ
+# can't turn it on through that. Just before pairing, when no Bluetooth
+# controller (an hciN switch) is on, the installer lifts that soft block,
+# saying so. A hard block is a switch: it leaves that alone, and musegadget
+# pair reports it.
+unblock_bluetooth() {
+    local entry blocked=()
+    for entry in "$RFKILL_DIR"/*; do
+        [ "$(cat "$entry/type" 2>/dev/null)" = bluetooth ] || continue
+        case "$(cat "$entry/soft" 2>/dev/null)$(cat "$entry/hard" 2>/dev/null)" in
+            00) case "$(cat "$entry/name" 2>/dev/null)" in hci[0-9]*) return ;; esac ;;   # a controller is on
+            10) blocked+=("$entry") ;;
+        esac
+    done
+    if [ "${#blocked[@]}" -eq 0 ]; then return; fi
+    for entry in "${blocked[@]}"; do
+        say "Turning Bluetooth on to pair: ${entry##*/} was soft-blocked (rfkill)"
+        printf '0\n' | as_root tee -- "$entry/soft" >/dev/null || warn "couldn't unblock Bluetooth."
+    done
+}
+
 pair() {
     local force='' checked=0
     if as_root test -s "$STATE_DIR/pairing.json"; then
-        # One the service won't use (config.pairing_problem(), such as one
-        # from before pairings named their node id) is paired again: 3. Any
-        # other failure (a check that can't run or that fails) leaves it to
-        # the service.
-        as_root "$VENV/bin/python" -I -c 'import json, sys
+        # config.pairing_state(), read once: valid, 0; gone meanwhile (the
+        # service removed one the Muse had removed), removed by the Muse, or
+        # content that isn't a pairing, 4: paired as new, so a pairing saved
+        # since is left alone; a record the service won't use (from before
+        # pairings named their node id), 3: paired again with --force; one
+        # that can't be read, or a check that can't run, 2: left to the service.
+        as_root "$VENV/bin/python" -I -c 'import sys
+from pathlib import Path
 try:
     from musegadget import config
-    with open(sys.argv[1], encoding="utf-8") as f:
-        text = f.read()
+    state, record = config.pairing_state(Path(sys.argv[1]))
 except Exception:
     sys.exit(2)
-try:
-    saved = json.loads(text)
-except ValueError:
-    sys.exit(3)
-sys.exit(3 if config.pairing_problem(saved) is not None else 0)' "$STATE_DIR/pairing.json" 2>/dev/null || checked=$?
+sys.exit(4 if state == config.INVALID and record is None else
+         {config.VALID: 0, config.GONE: 4, config.REJECTED: 4, config.UNCLEAR: 2}.get(state, 3))' \
+            "$STATE_DIR" 2>/dev/null || checked=$?
         if [ "$checked" = 0 ]; then
             say "Already paired; the service will reconnect to your Muse."
             return
         fi
-        if [ "$checked" != 3 ]; then
+        if [ "$checked" = 3 ]; then
+            say "The saved pairing can't be used; pair again."
+            force=1
+        elif [ "$checked" != 4 ]; then
             warn "couldn't check the saved pairing; 'sudo musegadget info' shows whether it's used."
             return
         fi
-        say "The saved pairing can't be used; pair again."
-        force=1
     fi
     if [ "$NO_PAIR" = 1 ]; then
         say "Skipping pairing. Run 'sudo musegadget pair${force:+ --force}' when you're ready."
         return
     fi
+    unblock_bluetooth
     cat <<EOF
 
 Pair with your Muse:
@@ -1666,7 +1730,7 @@ uninstall() {
 }
 
 main() {
-    SOURCE="$DEFAULT_SOURCE" RUN_AS="" SDK_TOKEN="" ASSUME_YES=0 NO_PAIR=0 UNINSTALL=0 PURGE=0 UV_TMP=""
+    SOURCE="$DEFAULT_SOURCE" RUN_AS="" SDK_TOKEN="" ASSUME_YES=0 NO_PAIR=0 NO_BLUEZ_CONFIG=0 UNINSTALL=0 PURGE=0 UV_TMP=""
     PROXY="" NO_PROXY_HOSTS="" REMOVE_PROXY=0
     # Nothing the installer creates should be writable by group or others.
     umask 022
@@ -1676,6 +1740,7 @@ main() {
             --run-as) RUN_AS="${2:?--run-as needs a value}"; shift 2 ;;
             --sdk-token) SDK_TOKEN="${2:?--sdk-token needs a value}"; shift 2 ;;
             --yes|-y) ASSUME_YES=1; shift ;;
+            --no-bluez-config) NO_BLUEZ_CONFIG=1; shift ;;
             --no-pair) NO_PAIR=1; shift ;;
             --uninstall) UNINSTALL=1; shift ;;
             --purge) PURGE=1; shift ;;
@@ -1685,12 +1750,15 @@ main() {
             *) usage >&2; die "unknown option: $1" ;;
         esac
     done
+    if [ "$PURGE" = 1 ] && [ "$UNINSTALL" = 0 ]; then
+        die "--purge requires --uninstall."
+    fi
     if [ "$PROXY" = none ]; then
         PROXY="" REMOVE_PROXY=1
         [ -z "$NO_PROXY_HOSTS" ] || die "--no-proxy goes with a proxy, not --proxy none."
     elif [ -n "$PROXY" ]; then
         valid_proxy "$PROXY" ||
-            die "--proxy needs an http:// URL with a port and without spaces or quotes, such as http://proxy.example:3128."
+            die "--proxy needs an http:// URL with a host and port (1-65535) and without spaces or quotes, such as http://proxy.example:3128."
     elif [ -n "$NO_PROXY_HOSTS" ]; then
         die "--no-proxy goes with --proxy."
     fi
@@ -1725,7 +1793,7 @@ main() {
     install_musegadget
     check_prefix
     check_trust_store
-    configure_bluez
+    if [ "$NO_BLUEZ_CONFIG" = 0 ]; then configure_bluez; fi
     save_sdk_token
     save_proxy
     install_service

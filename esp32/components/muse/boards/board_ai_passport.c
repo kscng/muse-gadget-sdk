@@ -45,10 +45,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "muse_adapter_draw.h"
 #include "muse_audio.h"
 #include "muse_board.h"
 #include "muse_mem.h"
 #include "muse_lvgl_hold.h"
+#include "muse_press_order.h"
 
 static const char *TAG = "board";
 
@@ -64,7 +66,7 @@ static const char *TAG = "board";
 #define LCD_PCLK_HZ (80 * 1000 * 1000)
 #define BL_HZ 5000
 #define LVGL_TASK_STACK 6144       /* down from the adapter's 8 KB: drawing runs on LVGL's own thread */
-#define DRAW_BUF_LINES 12          /* one buffer, 5.6 KB of internal RAM: a second is heap the Link session needs */
+#define DRAW_BUF_LINES 8           /* one buffer, 3.8 KB of internal RAM: the rest of the heap goes to the Link session */
 
 #define I2C_SDA GPIO_NUM_10
 #define I2C_SCL GPIO_NUM_7
@@ -91,6 +93,7 @@ static const char *TAG = "board";
 #define BTN_DOWN_MAX_MV 447
 #define BTN_OK_MAX_MV 1900
 #define BTN_STABLE 2               /* polls (10 ms each) a reading must hold */
+#define BTN_HELD 8                 /* ... to end a press, past a break in the held key's contact */
 
 typedef enum { KEY_NONE, KEY_UP, KEY_DOWN, KEY_OK } btn_key_t;
 
@@ -101,6 +104,7 @@ static adc_oneshot_unit_handle_t s_adc;
 static adc_cali_handle_t s_cali;
 static btn_key_t s_key, s_key_seen;
 static uint8_t s_key_count;
+static uint8_t s_keys_lost;   /* the keys (1 << key) whose presses a dead ADC's reads ended, each not yet read up */
 static uint8_t s_corner[LCD_RADIUS];   /* pixels outside the rounded corner, by row from the edge */
 
 /*
@@ -140,14 +144,18 @@ static int button_mv(void)
     return raw * 3300 / 4095;      /* uncalibrated: the windows are wide enough */
 }
 
-static btn_key_t read_key(void)
+static btn_key_t key_at(int mv)
 {
-    int mv = button_mv();
     return mv < 0 ? KEY_NONE
          : mv < BTN_UP_MAX_MV ? KEY_UP
          : mv < BTN_DOWN_MAX_MV ? KEY_DOWN
          : mv < BTN_OK_MAX_MV ? KEY_OK
          : KEY_NONE;
+}
+
+static btn_key_t read_key(void)
+{
+    return key_at(button_mv());
 }
 
 static esp_err_t init(void)
@@ -320,7 +328,8 @@ static lv_display_t *display_start(lv_indev_t **touch)
         .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
     };
     lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
-    if (!disp) {
+    const esp_lv_adapter_draw_bitmap_callbacks_t draw = { .custom_draw_bitmap = muse_adapter_draw_bitmap };
+    if (!disp || esp_lv_adapter_set_draw_bitmap_callbacks(disp, &draw, NULL) != ESP_OK) {
         return NULL;
     }
     /* Before LVGL's task starts, so no frame goes out unmasked. */
@@ -426,19 +435,43 @@ static unsigned key_edges(btn_key_t key, bool press)
     }
 }
 
-/* Only one button reads at a time; a change counts once it holds BTN_STABLE polls. */
+/* Only one button reads at a time; a change counts once it holds BTN_STABLE polls, BTN_HELD while a key is down:
+ * a held key's contact can break for some ms, and the node then rises through the windows above the key's (longer
+ * would join quick taps). A dead ADC still ends a press at BTN_STABLE. The release is reported that much later than
+ * the press, so the talk press counts its hold from as much after its edge (muse_board_t.release_lag_ms): a press
+ * measures as long as it was held, and a tap stays a tap. A press reports where its key was
+ * last seen up (muse_press_order.h): the pairing prompt's showing read before its last reading that found no key or a
+ * key above it on the ladder, with another key or none debounced, so it begins at its debounced edge. A key below it
+ * hides it (UP's 0 ohm reads UP whatever else is held, DOWN's 1k with OK's 2.2k still reads DOWN), so a reading of one
+ * is no reading of it up, nor does it end a lost press of it (each key a dead ADC's reads ended stays that lost press
+ * until a reading could show it up, through any outage after). */
 static unsigned poll_buttons(void)
 {
-    btn_key_t now = read_key();
+    static uint32_t up_seq[KEY_OK + 1];
+    uint32_t seq = muse_link_prompt_seq();   /* before the read */
+    int mv = button_mv();
+    btn_key_t now = key_at(mv);   /* not read: no key, so a dead ADC still ends a press */
     if (now != s_key_seen) {
         s_key_seen = now;
         s_key_count = 0;
     }
-    if (now == s_key || ++s_key_count < BTN_STABLE) {
-        return 0;
+    unsigned ev = 0;
+    if (now != s_key && ++s_key_count >= (s_key == KEY_NONE || mv < 0 ? BTN_STABLE : BTN_HELD)) {
+        /* The key a dead ADC's reads ended, read again before it was read up: that lost press, no new one. */
+        bool again = now != KEY_NONE && (s_keys_lost & 1u << now);
+        ev = key_edges(s_key, false) | (again ? 0 : key_edges(now, true));
+        if (now != KEY_NONE && !again) muse_input_press_seen_up(up_seq[now]);
+        if (mv < 0 && s_key != KEY_NONE) s_keys_lost |= 1u << s_key;
+        s_key = again ? KEY_NONE : now;
     }
-    unsigned ev = key_edges(s_key, false) | key_edges(now, true);
-    s_key = now;
+    if (mv < 0) {
+        return ev;   /* but no key seen up */
+    }
+    /* Each lost key read up (no key, or one above it on the ladder): its next press is a new one. */
+    s_keys_lost &= now == KEY_NONE ? 0 : ~((1u << now) - 1);
+    for (int k = KEY_UP; k <= KEY_OK; k++) {
+        if (s_key != (btn_key_t)k && (now == KEY_NONE || now > (btn_key_t)k)) up_seq[k] = seq;
+    }
     return ev;
 }
 
@@ -527,6 +560,7 @@ static const muse_board_t s_board = {
     .i2s_dma_frames = I2S_DMA_FRAMES,
     .mic_slot = 0,
     .poll_buttons = poll_buttons,
+    .release_lag_ms = (BTN_HELD - BTN_STABLE) * 10,   /* a release counts BTN_HELD polls, a press BTN_STABLE */
     .read_power = read_power,
     .power_off = power_off,
     .safe_key = safe_key,

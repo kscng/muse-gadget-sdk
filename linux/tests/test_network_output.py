@@ -26,7 +26,7 @@ from musegadget import network
 def test_connection_entry_survives_undecodable_diagnostics(monkeypatch, tool):
     """Decode real child output, including stderr that setup never uses."""
     real_run = subprocess.run
-    output = (b"yes:Example Net\n" if tool == "nmcli" else
+    output = (b"*:Example Net\n" if tool == "nmcli" else
               b"wpa_state=COMPLETED\nssid=Example Net\n")
     monkeypatch.setattr(network.shutil, "which", lambda name: name if name == tool else None)
     monkeypatch.setattr(network, "_wireless_interfaces", lambda: ["wlan0"])

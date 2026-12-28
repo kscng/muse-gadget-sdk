@@ -1,0 +1,80 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# M5Stack Tab5: ESP32-P4 v1.x, 16MB flash, 32MB PSRAM. 5" 720x1280
+# MIPI-DSI panel (ILI9881C + GT911, ST7123 or ST7121, probed at boot by
+# Espressif's BSP), ES8388 + ES7210, NP-F550 battery; pins come from the
+# BSP (espressif/m5stack_tab5) and M5Stack's documentation. The console
+# is the P4's USB Serial/JTAG on the USB-C port; the C6 is an SDIO
+# coprocessor. Load after sdkconfig.defaults and devices/sdkconfig.muse.
+CONFIG_IDF_TARGET="esp32p4"
+CONFIG_MUSE_DEVICE_MODEL_ID="muse-gadget-m5stack-tab5"
+CONFIG_MUSE_DEVICE_MODEL_NAME="M5Stack Tab5"
+CONFIG_MUSE_BOARD_M5STACK_TAB5=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+# Tab5 units ship v1.x silicon (v1.3 measured): a v3 image does not boot
+# on it, and IDF guarantees 360 MHz before v3 (and offers PSRAM at 250 MHz
+# only from v3).
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_100=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=n
+# The DPI scans 1.8MB frame buffers in PSRAM 60 times a second. As on the
+# Waveshare P4 4.3: 128B cache lines, and code and rodata run from PSRAM
+# so flash fetches don't stall it. Not the 256KB L2 cache: it takes
+# 128KB more of internal RAM, and paired and online, the DMA-capable heap
+# fell to a 2KB block (ESP-Hosted RPCs and DNS then failed).
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+# CONFIG_SPIRAM_XIP_FROM_PSRAM is not set
+# The UI runs landscape through the adapter's 90-degree rotation, which
+# needs three DPI frame buffers from the BSP's panel creation.
+CONFIG_BSP_LCD_DPI_BUFFER_NUMS=3
+# The full-UI boards ignore this (the screen mic confirms pairing); BOOT
+# is the SAFE-mode key.
+CONFIG_HOMEHUB_BUTTON_GPIO=35
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_LV_COLOR_FORMAT_RGB565=y
+# esp_lvgl_adapter's PPA (2D accelerator) path falls back to LVGL's RGB888
+# blenders, which sdkconfig.muse leaves out.
+CONFIG_LV_DRAW_SW_SUPPORT_RGB888=y
+# Wi-Fi and BLE run on the C6 through ESP-Hosted 2.12 over 4-bit SDIO
+# (slot 1). The Tab5 wires it to GPIO8-13 (D3 D2 D1 D0 CLK CMD), not the
+# EV-board defaults; GPIO15 drives the C6's EN. The C6's 3V3 rail is
+# gated by the second IO expander, which the board powers before
+# app_main (tab5_c6_rail_early).
+CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
+CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y
+CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
+CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
+CONFIG_ESP_HOSTED_SDIO_4_BIT_BUS=y
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=12
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=13
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=11
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=10
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=9
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=8
+CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=15
+# NimBLE on the P4 talks to the C6's controller over ESP-Hosted's virtual HCI.
+CONFIG_BT_CONTROLLER_DISABLED=y
+CONFIG_BT_NIMBLE_TRANSPORT_UART=n
+CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=y
+CONFIG_ESP_HOSTED_NIMBLE_HCI_VHCI=y
+
+# Touch coordinates jitter ~20px under a still finger; LVGL's 10px
+# scroll limit cancels submenu taps as scrolls.
+CONFIG_LV_INDEV_DEF_SCROLL_LIMIT=30

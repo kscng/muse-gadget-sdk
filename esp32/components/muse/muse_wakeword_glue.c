@@ -93,6 +93,9 @@ static volatile bool s_enabled;      /* desired listening opt-in */
  * or kept. */
 static atomic_uint s_disables;
 static uint32_t s_arm_gen;           /* wake task only: s_disables when the wake was heard */
+/* Wake task only: s_disables as apply_requests() last found listening, read before s_enabled, so a disable that lands
+ * after it (while the chunk is read and inferred) moves the generation past it. */
+static uint32_t s_listen_gen;
 static volatile bool s_playback;     /* desired: own-voice playback active */
 static volatile bool s_ptt_turn;     /* desired: physical PTT turn recording */
 static atomic_bool s_pending_down, s_pending_up;   /* physical, from muse_voice */
@@ -257,11 +260,28 @@ static void tick(const muse_wakeword_input_t *in)
         s_capture_chunks++;
     }
     if (before == MUSE_WW_IDLE && now == MUSE_WW_ARMED) {
+#if CONFIG_MUSE_WAKEWORD_STARTS_CALL
+        /* Muse speaks its replies in a call only: a voice note's reply is a caption in silence. So a wake asks for a
+         * hands-free call, and nothing is captured here. The ask carries the disable generation listening was on in
+         * for this chunk: muse_voice drops the call wherever it waits, or hangs it up, once listening is turned off
+         * since. Nothing falls back to a note: a locked gadget opens its keypad ("Unlock to call") and starts
+         * neither, and a disable already in asks for nothing. */
+        muse_wakeword_core_abort(&s_core);
+        if (atomic_load(&s_disables) != s_listen_gen) {
+            ESP_LOGI(TAG, "wake heard as listening was turned off: no call");
+        } else if (muse_input_call_wake(s_listen_gen)) {
+            ESP_LOGI(TAG, "wake heard (runner=%s), asking for a hands-free call", muse_wakeword_runner_kind());
+        } else {
+            ESP_LOGI(TAG, "wake heard (runner=%s), no call (locked, or the input queue is full)",
+                     muse_wakeword_runner_kind());
+        }
+        return;
+#endif
         ESP_LOGI(TAG, "wake heard (runner=%s), listening for speech", muse_wakeword_runner_kind());
         s_armed_us = esp_timer_get_time();
         s_arm_gen = atomic_load(&s_disables);
         muse_state_set_asleep(false);   /* like a talk press: the prompt must be seen */
-        muse_state_set_caption("HEY MUSE HEARD - SPEAK NOW");
+        (void)muse_state_set_caption_owned("HEY MUSE HEARD - SPEAK NOW");   /* research never covers it */
     }
     if (act & MUSE_WW_ACTION_POST_PTT_DOWN) {
         /* The seed is the pre-roll through this chunk (at most 1 s). The
@@ -279,7 +299,7 @@ static void tick(const muse_wakeword_input_t *in)
          * same state when it accepts the turn, and replaces it with the
          * reason when it cannot (for example, Muse is not set up yet). */
         muse_state_set_mode(MUSE_MODE_LISTENING);
-        muse_state_set_caption("LISTENING...");
+        (void)muse_state_set_caption_owned("LISTENING...");   /* the speech cue stays too */
         /* Never a press ahead of an owed release. A press the queue
          * refused opens no turn: drop the session and its seed, so no
          * stray release or stale pre-roll follows it. */
@@ -328,6 +348,7 @@ static void tick(const muse_wakeword_input_t *in)
  * those objects are mutated, so no other task can race them. */
 static void apply_requests(void)
 {
+    s_listen_gen = atomic_load(&s_disables);   /* before s_enabled: muse_wakeword_set_enabled() writes them the other way */
     if (s_enabled != s_applied_enabled) {
         bool on = s_enabled;
         if (on) {

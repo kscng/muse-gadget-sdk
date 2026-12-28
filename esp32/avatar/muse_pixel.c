@@ -102,8 +102,23 @@ void muse_pixel_set_background(uint32_t rgb) {s_background=rgb&0xffffff;}
 static uint16_t s_pal[C_COUNT];
 static uint16_t s_pal_dim[C_COUNT];
 
+/* The AI Passport (ESP32-C3, no PSRAM) shows Muse still (muse_ui.c): one frame
+ * is drawn, and the buffers only drawing needs (the mask and the tables, 7 KB)
+ * go back to the heap, which a long reply's 8 KB TLS record needs. The board
+ * comes from muse_pixel.h (muse_state.h's sdkconfig.h): the host tools build
+ * this file without one, and draw every frame. */
+#if CONFIG_MUSE_BOARD_AI_PASSPORT
+#define STILL_ONCE 1
+#else
+#define STILL_ONCE 0
+#endif
+
 static uint8_t s_fb[W * H];
+#if STILL_ONCE
+static uint8_t *s_mask;
+#else
 static uint8_t s_mask[W * H];
+#endif
 
 static const uint8_t BAYER4[4][4] = {
     { 0, 8, 2, 10 },
@@ -124,9 +139,14 @@ static const uint8_t BAYER4[4][4] = {
 #define POW_LUT_N 256
 #define POW_LUT_MAX_Q QF(1.2f)          /* body_field() bails out beyond this */
 #define SQRT_LUT_N 1024                 /* indexed by x >> 2 */
+#if STILL_ONCE
+static int16_t *s_pow_dome, *s_pow_base, *s_sqrt;   /* in one block, while drawing */
+#define LUT_COUNT (2 * (POW_LUT_N + 1) + SQRT_LUT_N + 1)
+#else
 static int16_t s_pow_dome[POW_LUT_N + 1];   /* |u|^2.7 */
 static int16_t s_pow_base[POW_LUT_N + 1];   /* |u|^3.6 */
 static int16_t s_sqrt[SQRT_LUT_N + 1];
+#endif
 
 static void init_luts(void)
 {
@@ -609,7 +629,7 @@ enum { M_NONE, M_BODY, M_ARM, M_FOOT, M_FACE };
 
 static void draw_avatar(const avatar_t *j, const limb_t arms[2], const limb_t feet[2])
 {
-    memset(s_mask, 0, sizeof(s_mask));
+    memset(s_mask, 0, W * H);
     limb_q_t arm_q[2], foot_q[2];
     for (int i = 0; i < 2; i++) {
         limb_setup(&arms[i], 2.9f, 5.2f, &arm_q[i]);
@@ -999,8 +1019,10 @@ static void draw_alert(int x, int y)
 /*
  * Screen pixel -> grid cell, with 0x80 set on a cell's last screen pixel. When
  * cells are 3+ pixels, that edge is drawn dimmer so the pixel grid shows.
+ * Pixels past the map (a size over MUSE_PIXEL_MAX_PX) repeat its last row and
+ * column.
  */
-#define MAP_MAX 512
+#define MAP_MAX MUSE_PIXEL_MAX_PX
 static uint8_t s_map[MAP_MAX];
 static int s_size;
 
@@ -1018,25 +1040,36 @@ void muse_pixel_set_size(int px)
 void muse_pixel_scale(uint16_t *dst, int stride_px, int x0, int x1, int y0, int y1)
 {
     int n = x1 - x0 + 1;
-    const uint8_t *xmap = &s_map[x0];
+    int last = s_size > 0 ? s_size - 1 : 0;
+    /* Columns from the map; any past it take its last column. */
+    int mapped = x0 > last ? 0 : (x1 < last ? x1 : last) - x0 + 1;
+    const uint8_t *xmap = &s_map[x0 < last ? x0 : last];
     const uint16_t *prev = NULL;
     uint8_t prev_m = 0;
     for (int y = y0; y <= y1; y++, dst += stride_px) {
-        uint8_t m = s_map[y];
+        uint8_t m = s_map[y < last ? y : last];
         if (prev && m == prev_m) {
             memcpy(dst, prev, n * sizeof(uint16_t));
             continue;
         }
         const uint8_t *row = &s_fb[(m & 0x7f) * W];
         if (m & 0x80) {
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < mapped; i++) {
                 dst[i] = s_pal_dim[row[xmap[i] & 0x7f]];
             }
         } else {
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < mapped; i++) {
                 uint8_t xm = xmap[i];
                 uint8_t c = row[xm & 0x7f];
                 dst[i] = xm & 0x80 ? s_pal_dim[c] : s_pal[c];
+            }
+        }
+        if (mapped < n) {
+            uint8_t xm = s_map[last];
+            uint8_t c = row[xm & 0x7f];
+            uint16_t edge = (m | xm) & 0x80 ? s_pal_dim[c] : s_pal[c];
+            for (int i = mapped; i < n; i++) {
+                dst[i] = edge;
             }
         }
         prev = dst;
@@ -1047,11 +1080,39 @@ void muse_pixel_scale(uint16_t *dst, int stride_px, int x0, int x1, int y0, int 
 void muse_pixel_render(const muse_pose_t *p)
 {
     static muse_speaking_t speech;
+#if STILL_ONCE
+    static bool s_still;
+    if (s_still) {
+        return;
+    }
+    /* Idle, eyes open and ahead (the first blink and glance are later). */
+    muse_pose_t still = *p;
+    still.mode = MUSE_MODE_IDLE;
+    still.mode_t = 10.0f;
+    still.t = 0.5f;
+    still.level = 0;
+    still.happy = 0;
+    still.working = 0;
+    p = &still;
+    int16_t *luts = malloc(LUT_COUNT * sizeof(int16_t));
+    s_mask = malloc(W * H);
+    if (!luts || !s_mask) {
+        free(luts);
+        free(s_mask);
+        s_mask = NULL;
+        return;   /* tried again next frame */
+    }
+    s_pow_dome = luts;
+    s_pow_base = luts + POW_LUT_N + 1;
+    s_sqrt = s_pow_base + POW_LUT_N + 1;
+    init_luts();
+#else
     static bool s_luts;
     if (!s_luts) {
         init_luts();
         s_luts = true;
     }
+#endif
     float dt = s_eyes.last_t > 0 ? clampf(p->t - s_eyes.last_t, 0, 0.2f) : 0.04f;
     s_eyes.last_t = p->t;
 
@@ -1315,5 +1376,11 @@ void muse_pixel_render(const muse_pose_t *p)
     if (mode == MUSE_MODE_ERROR) {
         draw_alert(iround(j.cx + 18), iround(top - 1));
     }
-
+#if STILL_ONCE
+    free(s_pow_dome);
+    free(s_mask);
+    s_pow_dome = s_pow_base = s_sqrt = NULL;
+    s_mask = NULL;
+    s_still = true;
+#endif
 }

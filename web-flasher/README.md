@@ -20,7 +20,9 @@ A page on GitHub Pages that flashes Muse Gadget firmware from Chrome or Edge
 over Web Serial, using [ESP Web Tools](https://esphome.github.io/esp-web-tools/).
 The ESP32 CI (`.github/workflows/esp32.yml`) packages the boards listed in
 `boards.json` from its own builds, assembles the site on every run, and deploys
-it when it runs on `main` (each push, or a run started by hand).
+it when it runs on `main` (each push, or a run started by hand) of the public
+`meta/muse-gadget-sdk` repository (never from a fork or a private
+copy).
 
 ## Scripts from this site only
 
@@ -41,6 +43,11 @@ against the registry's integrity), update `THIRD_PARTY_LICENSES.md` from that
 release's `package-lock.json`, and recheck `flasher-hooks.js` against the new
 dialog and the dialog module's name in `page.js`, which loads it with the page
 (so a page left open across a deploy or rollback never needs it from the site).
+`page.js` holds the board list from the button's `navigator.serial.requestPort()`
+until it has handled the dialog's `closed` event, or until that port's next `open()`
+(the button's, before any dialog) fails, and while Connect & install is off it answers
+`requestPort()` with no port: recheck that the new button still asks, opens and fires
+`closed` that way, and does nothing when it gets no port.
 
 The M5Stack AtomS3 + Atomic Voice Base profile is experimental. It uses the
 AtomS3's 8 MB flash and has no PSRAM; replies are shown as text on its display.
@@ -56,7 +63,10 @@ NVS, answers `@sdk_token ok` and restarts with it; NVS survives updates from
 the page, so it's needed once per gadget. The firmware side is
 `esp32/main/sdk_token_console.h`: Muse boards take the command on their own
 console, other boards on the console UART and the chip's USB Serial/JTAG
-port. It's serial-only, so it can't be set over BLE.
+port. It's serial-only, so it can't be set over BLE. The token goes only to
+the port picked for **Send token to gadget**. When the gadget stays silent
+there, the page asks to pick its other port: a multi-channel bridge such as
+the SenseCAP Watcher's CH342 shows two.
 
 The page keeps the token only until the tab closes, unless the maker ticks
 **Remember this token on this computer**
@@ -68,6 +78,27 @@ gadget, and a reload fills it in; unticking, **Forget saved token** and
 (`muse-sdk-token`): that copy is deleted at load, never taken as consent.
 The token never reaches the session log or Save log, only its length and
 SHA-256 prefix.
+
+## Optional local flash backup
+
+In desktop browsers with a folder picker, select **Back up flash before
+installing** and choose a private, unsynced folder. Then connect and confirm
+the install as usual. The backup goes into a new file there,
+`gadget-private-<date>-<time>.bin`; no file already in the folder is
+replaced. (A save-file picker would empty an existing file it was given
+before the page could refuse it.) The file can contain tokens, Wi-Fi
+passwords, recordings and pairing keys. Never share it or restore it onto
+another gadget.
+
+Before either erase or write, the installer reads the detected flash in
+256 KiB blocks, reopens the saved file and compares it byte for byte with
+a second device read; the dialog shows its progress and the board's usual
+warnings. Keep USB connected. This may take several minutes. An unknown
+capacity, a failed read or a mismatch stops the install. A retry from the
+same dialog after a failed erase or write keeps that backup and takes no
+other. Keep your original backup if a later write fails. The file contains
+raw bytes, with no browser restore or portability guarantee. No backup data
+is uploaded.
 
 ## Updates say what happened
 
@@ -103,7 +134,7 @@ SHA-256 prefix.
 The pure logic (version compare, masking, stop messages, the log) is in
 `flasher-core.js`, which `esp32/tests/test_web_flasher.py` runs in Node,
 against `tools/redact.py` for the masking. What these steps say is in
-`i18n.js` in English and Japanese like the rest of the page (`install.*`,
+`i18n.js` in every language, like the rest of the page (`install.*`,
 `stop.*`, `transfer.*`, `version.*`, `log.*`); the lines the page adds to the
 installer's dialog follow the page's language, while the dialog's own text
 stays English. The session log's own lines are English; status lines go in
@@ -120,9 +151,43 @@ partition table). The manifest's parts are named by their content
 installer's downloads stops the install instead of mixing builds. The minimum
 is the one in the manifest the installer installs; Connect & install stays off until the selected board's manifest has
 loaded with it (a manifest that takes over 20 seconds fails like a missing
-one), and with no minimum nothing is erased or written. It doesn't
-check PSRAM: esptool only sees PSRAM inside the chip's package, and some boards
+one), and with no minimum nothing is erased or written. It doesn't check
+PSRAM: esptool only sees PSRAM inside the chip's package, and some boards
 have it beside the chip.
+
+The board list, and Connect & install with it, are off from the moment Connect &
+install (or its Try Again) asks for a port until the installer's dialog has closed
+and the page is done with the port (the version read back and the token sent).
+Send token, Check version and Device settings' Connect are off for that time too,
+and the board list is also off while Send token or Check version holds a port.
+ESP Web Tools loads its "No port selected" dialog, with its Try Again, on the
+first cancelled picker after the page loads, so that time it can come up late:
+its Try Again asks for a port only while Connect & install is on, and otherwise
+does nothing. So one install runs at a time, and a port is installed, paced and
+checked as the board it was picked for.
+
+Before an install starts, and again when the dialog closes, the version read the
+page started when the dialog connected gets 2 seconds to stop. The install
+starts only once that read has stopped, from one Install click at a time, and
+only if the dialog is still up and still on that screen (Back drops the click).
+A gadget that has stopped taking data can keep that read's write, and with it
+the port, past the 2 seconds: the page then installs nothing (it closes the
+dialog if the install was about to start), says to unplug the gadget and gives
+the controls back, but keeps that port out of every picker until a close of it
+succeeds or it's unplugged. Once the dialog has closed, its port gets about 4
+seconds to close (longer in a background tab whose timers the browser slows); if
+it doesn't after an install, the page skips the version read back and the token,
+and says to unplug the gadget and use Check version and Send token. These limits
+cover stopping the read and closing the port, not the read back and token send
+that follow.
+
+## Checking the write
+
+After writing, the installer asks the ESP loader to checksum each region
+before reporting completion. The manifest includes the length and MD5
+checksum supported by the loader. This detects accidental transfer and flash
+errors. It does not authenticate the publisher. A missing response or a
+mismatch stops the install without repeating the write.
 
 ## Device settings
 
@@ -139,36 +204,44 @@ go one at a time, and a failed one shows what the gadget has instead.
   firmware's ranges; never Wi-Fi, pairing or token commands. The SDK token goes
   only through the token step above.
 - The status shows whether the gadget has a Muse credential, never the
-  credential, plus its Wi-Fi network name and IP address. The page draws
-  what the gadget sends as text and keeps none of it.
+  credential, plus its Wi-Fi network name and IP address. A field named for a
+  secret by the rule the log's masking uses (`SECRET_KEY_PATTERN`: a token,
+  secret, password, passphrase or PSK, or a named key such as `device_key`),
+  at any depth, shows only whether it's set. The page draws what the gadget
+  sends as text and keeps none of it.
 - It picks the port and paces writes like the token step, from the selected
   board. Changing the board closes its port. While it holds a port, or is
   still closing one, Connect & install, Send token and Check version are off
   (their port pickers need the click itself, so the card can't close first),
-  and while the token goes out or a version read holds a port the card can't
-  connect.
+  and while the token goes out, a version read holds a port or an install is
+  under way (until the page is done with its port) the card can't connect.
 - The `ok` line is logged at INFO, every board's default. A build that logs
   less makes each save time out rather than report success.
 
 ## Languages
 
-The page is in English, with a Japanese switch in the header. The visitor's
-choice is kept in this browser (`localStorage`); until they choose, a browser
-whose first language is Japanese gets Japanese. Every piece of text is in
-`i18n.js`, by key, in both languages: index.html marks elements with
+The page is in English, with a switch for Japanese and Brazilian Portuguese in
+the header. The visitor's choice is kept in this browser (`localStorage`);
+until they choose, a browser whose first language is Japanese gets Japanese,
+and one whose first language is Portuguese, of any country, gets Brazilian
+Portuguese. Every piece of text is in `i18n.js`, by key, in every language:
+index.html marks elements with
 `data-i18n="key"` (or `data-i18n-label` for an `aria-label`), and the scripts
 call `t(key, params)`. Switching redraws all of it, status lines included.
 Text is only ever set as text, never as HTML.
 
-- Add new text to both tables. `tests/i18n.test.mjs` fails on a key missing
-  from either, on placeholders (`{name}`) or code that differ, and on visible
+- Add new text to every table. `tests/i18n.test.mjs` fails on a key missing
+  from any, on placeholders (`{name}`) or code that differ, and on visible
   text in index.html that isn't in the table.
 - Keep names, domains, URLs, console commands and token formats as they are.
 - ESP Web Tools' install dialog has no language setting (10.4.0), so it stays
-  in English; the page says so in Japanese.
+  in English; the page says so in the other languages.
 - The Japanese was machine-translated and reviewed, reusing the contributor's
   own Japanese for the Device settings terms. Corrections from native
   speakers are welcome.
+- The Brazilian Portuguese was machine-translated and reviewed by a native
+  speaker, reusing the terms of the firmware's own
+  (`esp32/components/muse/muse_lang.c`).
 
 ## Adding a board
 

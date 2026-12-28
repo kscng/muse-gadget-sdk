@@ -34,6 +34,8 @@ void mg_app_power_off(const char *why);
 /* An owner change (mg_setup.c, once what the owner left under mg/ is erased): the live copies of it, the gadget's
  * settings, the phone's clock offset and the last crash's breadcrumb, back to what a boot with none stored has. */
 void mg_app_owner_forget(void);
+/* A first setup (mg_setup.c, once mg/crash is erased): the live copy of a crash breadcrumb from before it. */
+void mg_app_crash_forget(void);
 /* Before Bluetooth: stays off after an unplug that followed a power
  * off on USB, or with a low cell off USB; charges dark on USB with a low
  * cell until it reaches CONFIG_MG_BATTERY_RESUME_MV (or a key press).
@@ -102,6 +104,28 @@ uint32_t mg_board_reset_cause(uint32_t hw);
  * it's never push-to-talk and its release is swallowed. real: the button's
  * GPIO; injected_counts: this build takes an injected press. In SAFE too. */
 bool mg_board_press_take(bool real, bool injected_counts);
+struct gpio_dt_spec;
+/* CONFIG_MG_UPDATE_KEY: the update key's pin, its gpio-keys key's gpios,
+ * taken once at mg_button_init(); every board with the key defines it (no
+ * default: a build without it fails to link). The button reads it,
+ * never configures it (gpio-keys owns it), on the system work queue right
+ * after a prompt's cue first lights and, until it reads up, at the cue's
+ * frames and at each edge of the pin (a second GPIO callback beside
+ * gpio-keys' that only counts the edge), as it reads the talk key's: a key
+ * read down, or a failed read, gets no up evidence there, and one that has
+ * had an edge since a read that found it down went up after that read, so
+ * a pulse gpio-keys debounces away costs no press, even one begun right
+ * after it (mg_input_policy.h). NULL names no pin: no read finds the key
+ * up, so only its release reported while the cue shows lets its next
+ * press count (its debounced state alone is no up evidence). */
+const struct gpio_dt_spec *mg_board_update_key_pin(void);
+/* The board's own output for the LED's cues (an RGB LED, a PWM channel, a
+ * driver chip), beside led0 or instead of it: ready (weak, false) once it can
+ * show them, set at each frame of the tick (weak, -ENOTSUP), on the system
+ * work queue; 0 when the frame went out. A board with neither led0 nor a
+ * ready cue output shows no prompt's cue, so no prompt ever shows. */
+bool mg_board_cue_ready(void);
+int mg_board_cue_set(bool on);
 /* The board's own update path is live on this connection (weak, false): its
  * transfer moving, or a press admitted it, never its prompt alone
  * (mg_reach_update_live()); the link then counts as reachable

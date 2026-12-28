@@ -113,12 +113,13 @@ class DeviceDescriptionTest(unittest.TestCase):
             self.skipTest("C compiler unavailable")
         flags = ["-std=c11", "-D_DEFAULT_SOURCE", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                  *sanitizer_flags(),
-                 "-DCJSON_NESTING_LIMIT=16", "-I", str(CJSON), "-I", str(ROOT / "main")]
+                 "-DCJSON_NESTING_LIMIT=16", "-I", str(CJSON), "-I", str(ROOT / "main"),
+                 "-DCONFIG_HOMEHUB_ERROR_REPORT=1"]   # crash reporting on, as every supported profile has it
         sources = [HOST_CJSON]
         if ble:
             (tmp / "ble_client_stubs.c").write_text(BLE_CLIENT_STUBS)
-            sources += [ROOT / "main/ble_commands.c", tmp / "ble_client_stubs.c"]
-            flags += ["-I", str(ROOT / "tests/ble_commands_fakes"), "-I", str(ROOT / "main")]
+            sources += [ROOT.parent / "xplat/ble_commands/src/ble_commands.c", tmp / "ble_client_stubs.c"]
+            flags += ["-I", str(ROOT.parent / "xplat/ble_commands/include")]
         if apps:   # the apps' own commands, as muse_apps.c advertises them
             source = (ROOT / "components/muse_apps/muse_apps.c").read_text()
             (tmp / "apps_advertise.c").write_text(
@@ -143,13 +144,14 @@ class DeviceDescriptionTest(unittest.TestCase):
     def registrations(self, defines: list[str], node_id: str = "gadget-0a1b2c",
                       display_name: str = "MuseGadget-0A1B2C", ble: bool = False,
                       ssid: str = "0123456789abcdef0123456789abcdef", apps: bool = False,
-                      apps_on: bool = True) -> list[str]:
+                      apps_on: bool = True, limit: int = 65536) -> list[str]:
         functions = "\n".join(function_source(NOISE, signature) for signature in (
             "static cJSON *string_param(", "static cJSON *int_param(", "static cJSON *integer_param(",
             "static cJSON *row_params(", "static void add_command(",
-            "static void add_register_metadata_string(", "static char *build_register_json(",
+            "static void add_register_metadata_string(", "static void add_register_boot(",
+            "static char *build_register_json(",
         ))
-        # Print however large it gets, so the test reports the real size.
+        # Print however large it gets, so the test reports the real size (LIMIT: REGISTER_LIMIT keeps the real one).
         cap = f"size <= {REGISTER_LIMIT} && !json"
         self.assertIn(cap, functions)
         harness = f'''
@@ -168,6 +170,12 @@ static const char *s_node_id = "{node_id}", *s_display_name = "{display_name}";
 static void copy_wifi_ssid(char *out, size_t size) {{ snprintf(out, size, "%s", s_wifi_ssid); }}
 static void make_uuid(char *out, size_t size) {{ snprintf(out, size, "00000000-0000-4000-8000-000000000000"); }}
 static int bits = 16;
+/* The longest boot the registration can carry: the longest reset name, up for
+ * over 300 years. */
+typedef int esp_reset_reason_t;
+static esp_reset_reason_t esp_reset_reason(void) {{ return 0; }}
+static const char *reset_reason_name(esp_reset_reason_t reason) {{ (void)reason; return "interrupt_watchdog"; }}
+static long long esp_timer_get_time(void) {{ return 9999999999LL * 1000000; }}
 /* The longest station address the registration can carry. */
 static bool tunnel_relay_lan_address(char *ip, size_t size, int *prefix) {{
     snprintf(ip, size, "255.255.255.255");
@@ -175,11 +183,18 @@ static bool tunnel_relay_lan_address(char *ip, size_t size, int *prefix) {{
     return true;
 }}
 bool led_status_display_info(int *w, int *h) {{ *w = 800; *h = 480; return true; }}
+/* face.set's description names the face file and its largest size: the longest node id's path. */
+static const char *mg_face_own_path(void) {{
+    static char path[128];
+    snprintf(path, sizeof(path), "workspace/devices/%s/face.jpg", s_node_id);
+    return path;
+}}
+static unsigned mg_face_max_bytes(void) {{ return 40960; }}
 int led_status_display_bits(void) {{ return bits; }}
 void ble_commands_register(cJSON *commands);
 void muse_apps_advertise(cJSON *commands);
 #include "register_family.h"   /* device_family and model_id */
-{functions.replace(cap, "size <= 65536 && !json")}
+{functions.replace(cap, f"size <= {limit} && !json")}
 int main(void) {{
     if (!s_node_id[0]) {{   /* no id the credentials are for: none goes out */
         assert(!build_register_json());
@@ -244,6 +259,25 @@ int main(void) {{
         ])[0])["params"]
         self.assertEqual((params["device_family"], params["model_id"]), ("acme", "acme-lamp"))
 
+    def test_voice_configure_only_where_there_is_a_speaker(self) -> None:
+        # voice.configure sets the speaker volume: a voice board with a speaker offers it, a microphone-only one
+        # (the ESP32-S3 N16R8 + INMP441) doesn't, so Muse never sets a volume that nothing plays at.
+        model = ['-DCONFIG_MUSE_DEVICE_MODEL_ID="acme-lamp"', '-DCONFIG_MUSE_DEVICE_MODEL_NAME="Acme Lamp"']
+        for speaker in (True, False):
+            with self.subTest(speaker=speaker):
+                defines = ["-DCONFIG_HOMEHUB_VOICE=1", *model]
+                if speaker:
+                    defines.append("-DCONFIG_HOMEHUB_VOICE_SPEAKER=1")
+                for line in self.registrations(defines):
+                    self.assertEqual("voice.configure" in json.loads(line)["params"]["commands_v2"], speaker)
+        # Every voice board but the microphone-only one has a speaker, and only then does Link answer it.
+        option = KCONFIG[KCONFIG.index("config HOMEHUB_VOICE_SPEAKER\n"):]
+        option = option[:option.index("help")]
+        self.assertIn("default y if HOMEHUB_VOICE && !HOMEHUB_VOICE_BOARD_ESP32_S3_N16R8_INMP441", option)
+        app = (ROOT / "main" / "app.c").read_text()
+        self.assertRegex(app, r'#if CONFIG_HOMEHUB_VOICE_SPEAKER\n\s+if \(strcmp\(command, "voice\.configure"\) == 0\)')
+        self.assertNotRegex(app, r'#if CONFIG_HOMEHUB_VOICE\n\s+if \(strcmp\(command, "voice\.configure"\) == 0\)')
+
     def test_register_fits_its_buffer_in_the_largest_builds(self) -> None:
         # The richest option sets a board can build with, plus the opt-in BLE
         # commands and the tunnel, at the largest values the build
@@ -255,7 +289,8 @@ int main(void) {{
             "e-paper status screen": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS", "CONFIG_HOMEHUB_RETERMINAL_SHT4X"],
             "SenseCAP Indicator": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS", "CONFIG_HOMEHUB_SENSECAP_SENSORS"],
             "four-colour e-paper": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS", "CONFIG_HOMEHUB_LED_BACKEND_WAVESHARE_EPD154G",
-                                    "CONFIG_HOMEHUB_WAVESHARE_154G_SHTC3", "CONFIG_HOMEHUB_VOICE"],
+                                    "CONFIG_HOMEHUB_WAVESHARE_154G_SHTC3", "CONFIG_HOMEHUB_VOICE",
+                                    "CONFIG_HOMEHUB_VOICE_SPEAKER"],
             "OLIGHKER four-ink e-paper": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS",
                                         "CONFIG_HOMEHUB_LED_BACKEND_OLIGHKER_AIO_01_EPD420_4C"],
             "full UI": ["CONFIG_HOMEHUB_LED_BACKEND_MUSE", "CONFIG_HOMEHUB_DISPLAY_COMMANDS",
@@ -264,7 +299,7 @@ int main(void) {{
                                    "CONFIG_MUSE_P4_CSI_CAMERA"],
             "full UI, WG1200": ["CONFIG_HOMEHUB_LED_BACKEND_MUSE", "CONFIG_HOMEHUB_DISPLAY_COMMANDS",
                                 "CONFIG_MUSE_BOARD_WXM_WG1200"],
-            "voice": ["CONFIG_HOMEHUB_VOICE"],
+            "voice": ["CONFIG_HOMEHUB_VOICE", "CONFIG_HOMEHUB_VOICE_SPEAKER"],
             "reTerminal E1001": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS",
                                  "CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_UC8179"],
             "reTerminal E1003": ["CONFIG_HOMEHUB_DISPLAY_COMMANDS",
@@ -309,28 +344,99 @@ int main(void) {{
                 # cJSON_PrintPreallocated asks for 5 bytes beyond the output.
                 self.assertLessEqual(size + 5, REGISTER_LIMIT)
 
-    def test_register_fits_with_webassembly_apps(self) -> None:
-        # Apps add their app.* commands; Kconfig keeps them apart from the
-        # BLE commands, which together wouldn't fit.
-        kconfig = (ROOT / "components/muse_apps/Kconfig").read_text()
-        self.assertIn("depends on !HOMEHUB_BLE_COMMANDS", kconfig)
+    def test_register_fits_on_the_stack_chan_with_its_commands(self) -> None:
+        # The Stack-Chan's profile with stackchan.look, stackchan.gesture and stackchan.lights, at the largest
+        # values the build accepts, and with every other command a Stack-Chan can build with: sound.play (on by
+        # default), the avatar face's face.set and the wake word's wakeword.disable (both opt-in). Kconfig keeps
+        # them apart from the apps, which with them wouldn't fit.
+        kconfig = (ROOT / "components/muse/Kconfig").read_text()
+        option = kconfig[kconfig.index("config MUSE_STACKCHAN_COMMANDS"):]
+        self.assertIn("depends on MUSE_BOARD_M5STACK_STACKCHAN && !MUSE_WASM_APPS", option.split("help")[0])
         model_id, model_name = "z" * 64, "~" * 128
         common = ["-DCONFIG_HOMEHUB_TUNNEL=1", "-DCONFIG_HOMEHUB_NET_FORWARD=1", "-DCONFIG_HOMEHUB_LED_BACKEND_MUSE=1",
-                  "-DCONFIG_HOMEHUB_DISPLAY_COMMANDS=1",
+                  "-DCONFIG_HOMEHUB_DISPLAY_COMMANDS=1", "-DCONFIG_MUSE_STACKCHAN_COMMANDS=1",
+                  "-DCONFIG_MUSE_SOUND_PLAY=1", "-DCONFIG_MUSE_AVATAR_FACE=1", "-DCONFIG_MUSE_WAKEWORD_ENABLE=1",
                   f'-DCONFIG_MUSE_DEVICE_MODEL_ID="{model_id}"', f'-DCONFIG_MUSE_DEVICE_MODEL_NAME="{model_name}"']
-        for profile, options in {"full UI, apps": ["CONFIG_MUSE_WATCHER_CAMERA"],
-                                 "full UI, P4 camera, apps": ["CONFIG_MUSE_P4_CSI_CAMERA"]}.items():
+        lines = self.registrations(common, "n" * 31, "d" * 31, ssid='\\"' * 32)
+        for line in lines:
+            commands = json.loads(line)["params"]["commands_v2"]
+            self.assertLessEqual({"sound.play", "face.set", "wakeword.disable"}, set(commands))
+            look, gesture, lights = (commands[name] for name in
+                                     ("stackchan.look", "stackchan.gesture", "stackchan.lights"))
+
+            def types(command):
+                return {name: param["type"]
+                        for name, param in (*command["required"].items(), *command["optional"].items())}
+            self.assertEqual(types(look), dict.fromkeys(("yaw", "pitch", "hold_s", "move_ms"), "integer"))
+            self.assertEqual(set(look["required"]), set())
+            self.assertEqual(types(gesture), {"name": "string", "count": "integer"})
+            self.assertEqual(set(gesture["required"]), {"name"})
+            self.assertEqual(types(lights), dict.fromkeys(("r", "g", "b", "hold_s"), "integer"))
+            self.assertEqual(set(lights["required"]), {"r", "g", "b"})
+        size = max(len(line) for line in lines)
+        print(f"link.register, Stack-Chan: {size} of {REGISTER_LIMIT} bytes")
+        self.assertLessEqual(size + 5, REGISTER_LIMIT)
+        # Without the option, none of them.
+        for line in self.registrations([d for d in common if "STACKCHAN" not in d]):
+            self.assertFalse(any(name.startswith("stackchan.") for name in json.loads(line)["params"]["commands_v2"]))
+
+    def test_register_fits_with_webassembly_apps(self) -> None:
+        # Apps add their app.* commands, and sound.play its own; Kconfig keeps
+        # both apart from the BLE commands, which together wouldn't fit. Apps
+        # with the avatar face's face.set are over 8 KB at the longest names
+        # without sound.play too, so Kconfig keeps sound.play off there; it
+        # fits beside apps and the wake word, or the face and the wake word.
+        kconfig = (ROOT / "components/muse_apps/Kconfig").read_text()
+        self.assertIn("depends on !HOMEHUB_BLE_COMMANDS", kconfig)
+        sound = KCONFIG[KCONFIG.index("config MUSE_SOUND_PLAY\n"):]
+        self.assertIn("depends on !HOMEHUB_BLE_COMMANDS && !(MUSE_WASM_APPS && MUSE_AVATAR_FACE)",
+                      sound[:sound.index("help")])
+        model_id, model_name = "z" * 64, "~" * 128
+        common = ["-DCONFIG_HOMEHUB_TUNNEL=1", "-DCONFIG_HOMEHUB_NET_FORWARD=1", "-DCONFIG_HOMEHUB_LED_BACKEND_MUSE=1",
+                  "-DCONFIG_HOMEHUB_DISPLAY_COMMANDS=1", "-DCONFIG_MUSE_SOUND_PLAY=1",
+                  f'-DCONFIG_MUSE_DEVICE_MODEL_ID="{model_id}"', f'-DCONFIG_MUSE_DEVICE_MODEL_NAME="{model_name}"']
+        profiles = {}
+        face, wake = "CONFIG_MUSE_AVATAR_FACE", "CONFIG_MUSE_WAKEWORD_ENABLE"
+        for camera, name in (("CONFIG_MUSE_WATCHER_CAMERA", "full UI"), ("CONFIG_MUSE_P4_CSI_CAMERA", "full UI, P4 camera")):
+            profiles[f"{name}, apps, sound.play"] = (True, [camera])
+            profiles[f"{name}, apps, wake word, sound.play"] = (True, [camera, wake])
+            profiles[f"{name}, avatar face, wake word, sound.play"] = (False, [camera, face, wake])
+        for profile, (apps, options) in profiles.items():
             with self.subTest(profile=profile):
                 lines = self.registrations([*common, *(f"-D{option}=1" for option in options)], "n" * 31, "d" * 31,
-                                           ssid='\\"' * 32, apps=True)
+                                           ssid='\\"' * 32, apps=apps)
                 for line in lines:
-                    self.assertIn("app.run", json.loads(line)["params"]["commands_v2"])
+                    commands = json.loads(line)["params"]["commands_v2"]
+                    self.assertEqual("app.run" in commands, apps)
+                    self.assertEqual("face.set" in commands, "CONFIG_MUSE_AVATAR_FACE" in options)
+                    self.assertEqual("wakeword.disable" in commands, "CONFIG_MUSE_WAKEWORD_ENABLE" in options)
+                    self.assertEqual(set(commands["sound.play"]["required"]), {"path"})
+                    self.assertEqual(commands["sound.play"]["timeout_ms"], 60000)
                 size = max(len(line) for line in lines)
                 print(f"link.register, {profile}: {size} of {REGISTER_LIMIT} bytes")
                 self.assertLessEqual(size + 5, REGISTER_LIMIT)
         # Apps are off in Settings until the person turns them on: then there are none to offer.
         for line in self.registrations(common, apps=True, apps_on=False):
             self.assertNotIn("app.run", json.loads(line)["params"]["commands_v2"])
+
+    def test_boot_never_takes_a_register_into_a_larger_buffer(self) -> None:
+        # The registration prints into the first of 2048, 2560, ... 8192 bytes it fits, and the session holds
+        # that buffer while it sends. boot goes only in the one the registration takes without it, so it never
+        # costs memory a registration without it wouldn't. Display names put the registration without boot well
+        # inside a step, then just under its end.
+        defines = ['-DCONFIG_MUSE_DEVICE_MODEL_ID="acme-lamp"', '-DCONFIG_MUSE_DEVICE_MODEL_NAME="Acme Lamp"']
+        boot = ',"boot":{"reset_reason":"interrupt_watchdog","uptime_seconds":9999999999}'
+        without = [len(line.replace(boot, "")) for line in self.registrations(defines, display_name="d")]
+        self.assertLess(max(without) - min(without), 20)
+        first = next(size for size in range(2048, REGISTER_LIMIT + 1, 512) if size - 200 > max(without))
+        # The last step too: one that fits 8 KB only without boot is still sent, without it.
+        for step in (first, REGISTER_LIMIT):
+            for room, kept in ((200, True), (30, False)):
+                name = "d" * (1 + step - room - max(without))
+                for line in self.registrations(defines, display_name=name, limit=REGISTER_LIMIT):
+                    self.assertEqual(boot in line, kept, f"{len(line)} bytes, {room} to spare without boot")
+                    self.assertLessEqual(len(line) + 5, step)
+                    self.assertEqual(json.loads(line)["params"]["display_name"], name)
 
     def test_register_leaves_out_an_ssid_with_control_characters(self) -> None:
         defines = ['-DCONFIG_MUSE_DEVICE_MODEL_ID="acme-lamp"', '-DCONFIG_MUSE_DEVICE_MODEL_NAME="Acme Lamp"']

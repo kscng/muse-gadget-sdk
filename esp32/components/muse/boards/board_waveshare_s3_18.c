@@ -40,15 +40,37 @@
 
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_lcd_touch_read.h"
 #include "muse_lvgl_hold.h"   /* every pause bounded (muse_lvgl_hold.h) */
 #include "muse_lcd_bands.h"
 #include "muse_mem.h"
 #include "muse_pmu.h"
 
+#if CONFIG_MUSE_MOTION_GESTURES
+#include "qmi8658_motion.h"
+
+static esp_err_t motion_enable(bool enable)
+{
+    return muse_qmi8658_enable(bsp_i2c_get_handle(), enable);
+}
+
+static esp_err_t motion_read(muse_motion_sample_t *out)
+{
+    muse_motion_sample_t raw;
+    esp_err_t err = muse_qmi8658_read(&raw);
+    if (err != ESP_OK) return err;
+    /* S3-18 V2 reads -Z face up and +X with the top edge up.
+     * Swap X/Y to keep display coordinates right-handed when flipping Z. */
+    *out = (muse_motion_sample_t){ .x = raw.y, .y = raw.x, .z = -raw.z };
+    return ESP_OK;
+}
+#endif
+
 static const char *TAG = "board";
 
 #define BOOT_GPIO GPIO_NUM_0
-#define PMU_KEY_EVERY 2         /* poll the PMU over I2C every 20 ms */
+#define PMU_KEY_EVERY 2         /* poll the PMU over I2C every 20 ms while awake */
+#define PMU_REST_MS 200         /* longest wait for a latched power-key event */
 #define DRAW_BUF_LINES 112      /* four bands to the screen (muse_lcd_bands.h) */
 #define LCD_CHUNK_BYTES (BSP_LCD_H_RES * 8 * 2)
 #define EXIO_RESET (IO_EXPANDER_PIN_NUM_0 | IO_EXPANDER_PIN_NUM_1 | IO_EXPANDER_PIN_NUM_2)
@@ -138,7 +160,8 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (bsp_touch_new(NULL, &s_tp) != ESP_OK) {
         return NULL;
     }
-    const esp_lv_adapter_touch_config_t tp_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    esp_lv_adapter_touch_config_t tp_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    tp_cfg.callbacks.custom_touch_read = muse_lcd_touch_read;   /* a failed read is no lift */
     *touch = esp_lv_adapter_register_touch(&tp_cfg);
     if (!*touch || esp_lv_adapter_start() != ESP_OK) {
         return NULL;
@@ -206,22 +229,31 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
     return *spk && *mic ? ESP_OK : ESP_FAIL;
 }
 
-/* PWR reaches only the PMU, so it's polled over I2C and there's no
- * wait_buttons: the input task polls every 50 ms while the display is paused. */
+/* Only the input task calls poll_buttons and wait_buttons. BOOT can
+ * interrupt light sleep. The PMU latches PWR edges until we read them. */
+static unsigned pmu_tick;
+
 static unsigned poll_buttons(void)
 {
-    static unsigned tick;
-    unsigned ev = muse_gpio_button_poll(&s_boot);
-    if (tick++ % PMU_KEY_EVERY == 0) {
+    unsigned ev = muse_input_press_seen_for(muse_gpio_button_poll(&s_boot));   /* each key's press its own */
+    if (muse_pmu_key_due(&pmu_tick, PMU_KEY_EVERY)) {
         unsigned key = muse_pmu_poll_key();
-        ev |= (key & MUSE_PMU_KEY_PRESS ? MUSE_BTN_AUX_PRESS : 0) |
-              (key & MUSE_PMU_KEY_RELEASE ? MUSE_BTN_AUX_RELEASE : 0);
+        ev |= muse_input_press_seen_for((key & MUSE_PMU_KEY_PRESS ? MUSE_BTN_AUX_PRESS : 0) |
+                                        (key & MUSE_PMU_KEY_RELEASE ? MUSE_BTN_AUX_RELEASE : 0));
     }
     return ev;
 }
 
+static void wait_buttons(int timeout_ms)
+{
+    int wait_ms = timeout_ms < PMU_REST_MS ? timeout_ms : PMU_REST_MS;
+    muse_gpio_buttons_wait((muse_gpio_button_t *const[]){ &s_boot }, 1, wait_ms);
+    pmu_tick = 0;   /* read PWR on every return, including an early BOOT wake */
+}
+
 static const muse_board_t s_board = {
     .name = "Waveshare ESP32-S3-Touch-AMOLED-1.8",
+    .oled = true,   /* self-lit panel: Appearance defaults to Dark */
     .width = BSP_LCD_H_RES,
     .height = BSP_LCD_V_RES,
     .round = false,
@@ -243,7 +275,12 @@ static const muse_board_t s_board = {
     .audio_init = audio_init,
     .mic_slot = 0,              /* one mic, on the left slot */
     .poll_buttons = poll_buttons,
+    .wait_buttons = wait_buttons,
     .read_power = muse_pmu_read_power,
+#if CONFIG_MUSE_MOTION_GESTURES
+    .motion_enable = motion_enable,
+    .motion_read = motion_read,
+#endif
     .power_off = muse_pmu_power_off,
 };
 

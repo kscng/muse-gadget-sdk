@@ -21,19 +21,33 @@ config MUSE_WAKEWORD_EXECUTORCH
     default "n"
 
 menu "Muse wake word"
-    depends on MUSE_ENABLED
+    depends on MUSE_ENABLED || HOMEHUB_VOICE
 
     config MUSE_WAKEWORD_ENABLE
         bool "Compile in hands-free wake word support"
         depends on SPIRAM && !MUSE_UI_FREEINK
+        depends on MUSE_ENABLED || !MUSE_GADGET_BLE_AUDIO
+        # Screenless boards: only those whose status light shows that it's
+        # listening (an LED ring, the reSpeaker Lite's LED, or a voice
+        # devkit's one LED, which this menu needs HOMEHUB_VOICE for). The
+        # full UI shows it on its screen, which a headless board's
+        # (MUSE_HEADLESS: a UI drawn into memory nothing shows) doesn't.
+        depends on (MUSE_ENABLED && !MUSE_HEADLESS) || HOMEHUB_LED_BACKEND_VOICE_RING || HOMEHUB_LED_BACKEND_RESPEAKER_LITE || HOMEHUB_LED_BACKEND_XVF3800 || HOMEHUB_LED_BACKEND_SATELLITE1 || (HOMEHUB_LED_BACKEND_DEVKIT_GPIO27 && HOMEHUB_VOICE)
         default n
         help
             Saying "Hey Muse" starts the same voice note as holding the
             talk button. This only compiles the feature in: listening also
             needs the opt-in on the device itself (Settings > Sound, the
-            quick menu, or "wake.on" over serial), so flashing this
-            firmware never starts listening on its own. No board overlay
-            enables it.
+            quick menu, or "wake.on" over serial, which the web flasher's
+            Device settings sends), so flashing this firmware never starts
+            listening on its own. On the full UI no board overlay enables
+            it; the screenless reSpeaker XVF3800, Satellite1 and ESP32-S3
+            N16R8 + INMP441 profiles compile it in, still off until that
+            opt-in. On Link voice boards it isn't offered with the
+            musegadgets BLE audio server (hands-free turns go to Muse over
+            Wi-Fi), and only on boards with a status light.
+            Not on a full-UI board with no screen to see (MUSE_HEADLESS, the
+            Atom VoiceS3R), which has no such light either.
 
             While listening is on, the microphone and codecs stay
             powered, so a battery board doesn't rest them when its
@@ -124,5 +138,31 @@ menu "Muse wake word"
             Hard cap even if endpointing never fires. The top of the range
             is the push-to-talk cap in muse_voice.c; a longer hands-free
             turn than a held button could record makes no sense.
+
+    config MUSE_WAKEWORD_STARTS_CALL
+        bool "A wake starts a live voice call instead of a voice note"
+        depends on MUSE_ENABLED && MUSE_REALTIME_VOICE
+        default n
+        help
+            Muse replies to a gadget in text: a voice note is answered by
+            captions, in silence, and only a live voice call is spoken. With
+            this on, saying "Hey Muse" asks for a hands-free call
+            (muse_input_call_wake()) in place of the voice note, so Muse
+            answers aloud. The mic is shut while Muse is audible, so you
+            take turns, and the call ends on a press, after the idle limit
+            (CONFIG_MUSE_REALTIME_VOICE_IDLE_S) or at the length limit
+            (CONFIG_MUSE_REALTIME_VOICE_MAX_S).
+
+            The wake word's guard changes: a voice note starts only once
+            speech follows the wake word, so a false trigger with nobody
+            speaking uploads nothing. A call starts at the wake itself and
+            streams the mic to Muse until it ends, so a false trigger
+            uploads audio until the idle limit in a quiet room, and up to
+            the length limit while speech keeps the call going. Turning
+            listening off drops a call a wake asked for that hasn't
+            started yet and hangs up one that has. A locked gadget starts
+            neither a call nor a note: the keypad opens with "Unlock to
+            call". Off, as on every board here, the wake word starts a
+            voice note as before.
 
 endmenu

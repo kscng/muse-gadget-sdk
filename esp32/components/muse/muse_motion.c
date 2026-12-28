@@ -18,6 +18,12 @@
 #include "muse_motion_core.h"
 #include "muse_board.h"
 #include "muse_settings.h"
+#if CONFIG_MUSE_SCREEN_ROTATION
+#include "muse_rotation.h"
+#endif
+#if CONFIG_MUSE_SOUND_PLAY
+#include "muse_voice.h"   /* face-down quiet stops a waiting sound */
+#endif
 #include "esp_log.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -31,6 +37,15 @@ static uint32_t s_last_poll, s_last_sample;
 static bool s_was_asleep;
 static atomic_uint s_wakes;
 static atomic_uint s_detection_ms;
+#if CONFIG_MUSE_SCREEN_ROTATION
+static muse_tilt_t s_tilt = { .edge = -1 };
+static atomic_int s_edge = -1;
+static atomic_uint s_turn;
+static bool s_gestures_asked, s_auto_asked;   /* each switch as last seen, for the retry after a fault */
+int muse_motion_edge(void) { return atomic_load(&s_edge); }
+unsigned muse_display_turn(void) { return atomic_load(&s_turn); }
+void muse_display_set_turn(unsigned turn) { atomic_store(&s_turn, turn); }
+#endif
 
 bool muse_motion_active(void) { return atomic_load(&s_active); }
 bool muse_motion_quiet(void) { return atomic_load(&s_quiet); }
@@ -41,6 +56,10 @@ uint32_t muse_motion_poll_ms(void)
 
 static void clear_state(void)
 {
+#if CONFIG_MUSE_SCREEN_ROTATION
+    s_tilt.edge = -1;
+    atomic_store(&s_edge, -1);
+#endif
     muse_motion_reset(&s_core);
     atomic_store(&s_quiet, false);
     atomic_store(&s_pose, MUSE_POSE_UNKNOWN);
@@ -69,8 +88,17 @@ bool muse_motion_tick(uint32_t now)
         if (s_core.have_reference) s_core.rebase = true;
     }
     s_was_asleep = asleep;
-    bool wanted = muse_settings_lift_wake() || muse_settings_face_down_quiet();
-    if (wanted != s_requested) {
+    bool gestures = muse_settings_lift_wake() || muse_settings_face_down_quiet(), wanted = gestures, retry = false;
+#if CONFIG_MUSE_SCREEN_ROTATION
+    /* Auto keeps the sensor on while awake beside the gestures. After a fault, a switch turned back on retries it
+     * as without Auto: both gestures off then one on, or Orientation off Auto and back. */
+    bool turning = muse_settings_orientation() == MUSE_ROTATE_AUTO;
+    retry = s_requested && !muse_motion_active() && ((gestures && !s_gestures_asked) || (turning && !s_auto_asked));
+    s_gestures_asked = gestures;
+    s_auto_asked = turning;
+    wanted |= !asleep && turning;
+#endif
+    if (wanted != s_requested || retry) {
         s_requested = wanted;
         clear_state();
         s_polled = false;
@@ -98,9 +126,20 @@ bool muse_motion_tick(uint32_t now)
     atomic_store(&s_x, a.x);
     atomic_store(&s_y, a.y);
     atomic_store(&s_z, a.z);
+#if CONFIG_MUSE_SCREEN_ROTATION
+    atomic_store(&s_edge, muse_stable_edge(&s_tilt, muse_up_edge(a.x, a.y, a.z), now));
+#endif
     bool wake = muse_motion_update(&s_core, a, now);
     atomic_store(&s_pose, s_core.pose);
-    atomic_store(&s_quiet, muse_settings_face_down_quiet() && s_core.pose == MUSE_POSE_DOWN);
+    bool quiet = muse_settings_face_down_quiet() && s_core.pose == MUSE_POSE_DOWN;
+    bool was_quiet = atomic_exchange(&s_quiet, quiet);
+#if CONFIG_MUSE_SOUND_PLAY
+    if (quiet && !was_quiet) {
+        muse_voice_clip_mute_changed();   /* face down: a sound waiting stops for good */
+    }
+#else
+    (void)was_quiet;
+#endif
     wake = wake && muse_settings_lift_wake();
     if (wake && asleep) {
         atomic_fetch_add(&s_wakes, 1);
@@ -114,10 +153,15 @@ void muse_motion_status(void)
     static const char *const poses[] = { "unknown", "face_up", "face_down", "upright" };
     /* Diagnostic fields are individual snapshots, not a synchronized frame. */
     printf("@motion {\"active\":%s,\"lift_wake\":%s,\"face_down_quiet\":%s,\"quiet\":%s,"
-           "\"pose\":\"%s\",\"accel_mg\":[%d,%d,%d],\"asleep\":%s,\"wakes\":%u,\"detect_ms\":%u}\n",
+           "\"pose\":\"%s\",\"accel_mg\":[%d,%d,%d],\"asleep\":%s,\"wakes\":%u,\"detect_ms\":%u",
            muse_motion_active() ? "true" : "false", muse_settings_lift_wake() ? "true" : "false",
            muse_settings_face_down_quiet() ? "true" : "false", muse_motion_quiet() ? "true" : "false",
            poses[atomic_load(&s_pose)], atomic_load(&s_x), atomic_load(&s_y), atomic_load(&s_z),
            muse_state_asleep() ? "true" : "false", atomic_load(&s_wakes), atomic_load(&s_detection_ms));
+#if CONFIG_MUSE_SCREEN_ROTATION
+    printf(",\"angle\":%u,\"edge\":%d,\"upright\":%d,\"rotation\":%d",
+           90 * muse_display_turn(), muse_motion_edge(), muse_settings_upright(), muse_settings_orientation());
+#endif
+    puts("}");
     fflush(stdout);
 }

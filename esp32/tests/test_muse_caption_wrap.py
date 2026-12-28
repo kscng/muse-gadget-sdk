@@ -212,6 +212,22 @@ class CaptionWrapTest(unittest.TestCase):
         self.assertEqual(self.pages("a \u2014 b", 21, 34, 12), [["a \u2014", "b"]])
         self.assertEqual(self.pages("a \u2014 b", 21, 33, 12), [["a", "\u2014", "b"]])
 
+    def test_temperature_symbols_fold_to_ascii_and_wrap_as_shown(self) -> None:
+        # None of the ASCII, Latin, or CJK caption fonts carry U+2103 / U+2109,
+        # so they fold the same way as U+00B0 + C/F ("oC" / "oF").
+        self.assertEqual(self.shown("22\u2103 / 72\u2109"), "22oC / 72oF")
+        self.assertEqual(self.shown("22\u2103"), self.shown("22\u00b0C"))
+        self.assertEqual(self.shown("72\u2109"), self.shown("72\u00b0F"))
+        self.assertEqual(self.shown("東京は22\u2103、NYは72\u2109です。"), "東京は22oC、NYは72oFです。")
+        # Measured as "oC" (two 10 px glyphs): "a oC" is 34 px, doesn't fit in 33.
+        self.assertEqual(self.pages("a \u2103 b", 21, 34, 12), [["a \u2103", "b"]])
+        self.assertEqual(self.pages("a \u2103 b", 21, 33, 12), [["a", "\u2103", "b"]])
+        # stand_in() binary-searches STAND_INS[], so code points must stay strictly sorted.
+        src = (ROOT / "components" / "muse" / "muse_text.c").read_text(encoding="utf-8")
+        table = src[src.index("STAND_INS[] = {"):src.index("};", src.index("STAND_INS[] = {"))]
+        cps = [int(m, 16) for m in re.findall(r"\{\s*0x([0-9A-Fa-f]+)\s*,", table)]
+        self.assertEqual(cps, sorted(set(cps)))
+
     def assert_lines_cover(self, text: str, pages: list[list[str]], cap: int = 400) -> None:
         """Every page fits the buffer, and its lines, less each page's overlap, are the text."""
         shown: list[str] = []

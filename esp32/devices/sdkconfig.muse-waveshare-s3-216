@@ -85,3 +85,13 @@ CONFIG_PM_PROFILING=y
 # NOTE vs the 1.75C overlay: no CONFIG_ESPTOOLPY_FLASHSIZE override. The 1.75C
 # board carries 32 MB flash; this one carries 16 MB, which is the muse default
 # (partitions_muse.csv needs 16 MB or more).
+
+# Copied from the 2.06 overlay. Avatar sync's busy()
+# gate needs >=48KB internal RAM free; this board sits at ~29K, so sync
+# never ran (status stuck at Updating). Move task stacks to PSRAM and push
+# >1KB allocations to PSRAM. MUSE_STATIC_BUFFERS_IN_PSRAM is already
+# selected by MUSE_REALTIME_VOICE; listed to match 2.06.
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+CONFIG_MUSE_STACKS_IN_PSRAM=y
+CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024

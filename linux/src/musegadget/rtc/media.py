@@ -113,25 +113,64 @@ class MediaSession:
         self.lost = asyncio.Event()
 
     async def connect(self, timeout: float = 10.0) -> str:
-        infos = await asyncio.get_running_loop().getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
-        addrs = list(dict.fromkeys((info[0], info[4][:2]) for info in infos))
-        if self.answer.ipv6:
-            addrs.insert(0, (socket.AF_INET6, (self.answer.ipv6, self.port)))
+        advertised = []
         if self.answer.ipv4:
-            addrs.insert(0, (socket.AF_INET, (self.answer.ipv4, self.port)))
-        for family, addr in addrs:
-            if self.use_udp:
-                self._tasks.append(asyncio.create_task(self._open_udp(family, addr)))
-            if self.use_tcp:
-                self._tasks.append(asyncio.create_task(self._open_tcp(addr)))
+            advertised.append((socket.AF_INET, (self.answer.ipv4, self.port)))
+        if self.answer.ipv6:
+            advertised.append((socket.AF_INET6, (self.answer.ipv6, self.port)))
+        seen = set()
+
+        def start_paths(addrs):
+            for family, addr in addrs:
+                if (family, addr) in seen:
+                    continue
+                seen.add((family, addr))
+                if self.use_udp:
+                    self._tasks.append(asyncio.create_task(self._open_udp(family, addr)))
+                if self.use_tcp:
+                    self._tasks.append(asyncio.create_task(self._open_tcp(addr)))
+
+        async def resolve():
+            try:
+                infos = await asyncio.get_running_loop().getaddrinfo(
+                    self.host, self.port, type=socket.SOCK_STREAM)
+            except socket.gaierror:
+                # The JOIN may have supplied usable addresses even when DNS fails.
+                if not advertised:
+                    raise
+                return
+            if not self._connected.is_set() and not self._closed:
+                start_paths((info[0], info[4][:2]) for info in infos)
+
+        # An advertised address can win even while DNS is stalled. Give both
+        # resolution and connectivity checks the same connection deadline.
+        start_paths(advertised)
+        dns = asyncio.create_task(resolve())
+        connected = asyncio.create_task(self._connected.wait())
         checks = asyncio.create_task(self._checks())
+
+        async def wait_connected():
+            done, _ = await asyncio.wait((dns, connected), return_when=asyncio.FIRST_COMPLETED)
+            if connected not in done:
+                dns.result()  # Preserve DNS errors when there are no advertised addresses.
+                await connected
+
         try:
-            await asyncio.wait_for(self._connected.wait(), timeout)
+            await asyncio.wait_for(wait_connected(), timeout)
         except asyncio.TimeoutError:
             await self.close()
             raise ConnectionError("no ICE connectivity to the media edge") from None
+        except (Exception, asyncio.CancelledError):
+            await self.close()
+            raise
         finally:
-            checks.cancel()
+            for task in (dns, connected, checks):
+                task.cancel()
+            await asyncio.gather(dns, connected, checks, return_exceptions=True)
+        # The winning TCP path can close while we finish cancelling DNS.
+        if self._selected is None or self.lost.is_set():
+            await self.close()
+            raise ConnectionError("media connection lost during ICE setup")
         for path in self._paths:
             if path is not self._selected:
                 path.close()

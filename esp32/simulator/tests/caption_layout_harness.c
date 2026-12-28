@@ -22,7 +22,9 @@
 #include "sim_services.h"
 #include "../../components/muse/muse_ui.c"
 
-static void check_read_caption(const char *text)
+/* Shows `text` on the read page (speaker off) and checks the doubled caption
+ * font, the centred column and that the text fits the page; returns its lines. */
+static int show_read_caption(const char *text)
 {
     muse_state_set_caption("%s", text);
     update_status(MUSE_MODE_SPEAKING, 1.0f);
@@ -36,11 +38,35 @@ static void check_read_caption(const char *text)
     lv_area_t box;
     lv_obj_get_coords(s_reply_lbl, &box);
     assert(abs((box.x1 + box.x2 + 1) / 2 - s_w / 2) <= 1);
-    assert(abs((box.y1 + box.y2 + 1) / 2 - (s_h / 2 + l->top + l->h / 2)) <= 1);
     lv_point_t size;
     lv_text_get_size(&size, lv_label_get_text(s_reply_lbl), caption_font(), 0,
                      CAPTION_LINE_SPACE, l->w / l->scale, LV_TEXT_FLAG_NONE);
     assert(size.y * l->scale <= l->h);
+    int pitch = lv_font_get_line_height(caption_font()) + CAPTION_LINE_SPACE;
+    return (size.y + CAPTION_LINE_SPACE) / pitch;
+}
+
+/* In a call the subtitle starts just under the small avatar and fills
+ * downward: the drawn (doubled) text's top is s_read_top, one line or many. */
+static int check_call_caption(const char *text)
+{
+    int lines = show_read_caption(text);
+    lv_area_t box;
+    lv_obj_get_coords(s_reply_lbl, &box);
+    lv_obj_get_transformed_area(s_reply_lbl, &box, LV_OBJ_POINT_TRANSFORM_FLAG_NONE);
+    assert(box.y1 == s_h / 2 + s_read_top);
+    return lines;
+}
+
+/* Outside a call a reply page is centred in the read box. */
+static int check_reply_page(const char *text)
+{
+    int lines = show_read_caption(text);
+    const answer_layout_t *l = &s_answers[ANSWER_READ];
+    lv_area_t box;
+    lv_obj_get_coords(s_reply_lbl, &box);
+    assert(abs((box.y1 + box.y2 + 1) / 2 - (s_h / 2 + l->top + l->h / 2)) <= 1);
+    return lines;
 }
 
 /* Rim hints fix a narrow reading column (StopWatch): keep its compact font. */
@@ -70,8 +96,9 @@ int main(void)
     assert(muse_ui_start() == ESP_OK);
     sim_services_set_call(true);
     sim_services_set_speaker(false);
-    check_read_caption("See you soon!");
-    check_read_caption("The museum opens at ten tomorrow. You can take the riverside path and stop for coffee along the way.");
+    assert(check_call_caption("Bye now") == 1);
+    assert(check_call_caption("See you soon!") == 2);
+    assert(check_call_caption("The museum opens at ten tomorrow. You can take the riverside path and stop for coffee along the way.") > 2);
     assert(strstr(lv_label_get_text(s_reply_lbl), "along the way."));
     /* A mute toggle must restore the regular caption font and its scale. */
     sim_services_set_speaker(true);
@@ -80,7 +107,11 @@ int main(void)
     assert(lv_obj_get_style_text_font(s_reply_lbl, 0) == caption_font());
     assert(lv_obj_get_style_transform_scale_x(s_reply_lbl, 0) == 256);
     sim_services_set_speaker(false);
-    check_read_caption("Back in the centre.");
+    assert(check_call_caption("Back under the avatar.") > 1);
+    sim_services_set_call(false);
+    assert(check_reply_page("Bye now") == 1);
+    assert(check_reply_page("See you soon!") == 2);
+    assert(check_reply_page("Open at ten. See you.") > 2);
     check_rim_column();
     lv_deinit();
     return 0;

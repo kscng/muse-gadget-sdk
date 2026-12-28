@@ -247,6 +247,76 @@ int main(void) {
         self.assertEqual(n, "8")
 
 
+class OfflineClipsAfterAForget(unittest.TestCase):
+    """mg_ble.c's clip_stale(), compiled from the glue itself with its clock (mg_now_ms) and the marks a setup's
+    forget sets (mg_ble_queue_forget), esp_timer faked: a clip recorded before the forget is the last owner's and isn't
+    saved, and every clip recorded after it is saved, however long after. Before, the 32-bit compare read every clip
+    recorded from 24.8 days after a forget as recorded before it, for 24.8 days of every 49.7 (2^31 ms of 2^32)."""
+
+    DRIVER = r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#define CONFIG_MUSE_GADGET_BLE_QUEUE 1
+static int64_t fake_us;
+static int64_t esp_timer_get_time(void) { return fake_us; }
+@NOW@
+@DECL@
+static void forget(void)
+{
+@MARKS@
+}
+@STALE@
+int main(void)
+{
+    const int64_t min_us = 60000000LL, day_us = 1440 * min_us;
+    int bad = 0;
+    fake_us = 9 * min_us;   /* a press 9 min after boot */
+    uint32_t before = mg_now_ms();
+    fake_us = 10 * min_us;   /* the setup's forget */
+    forget();
+    fake_us += 5000000;   /* that clip saved 5 s later */
+    if (!clip_stale(before)) {
+        printf("a clip recorded before the forget: saved\n");
+        bad++;
+    }
+    for (int d = 0; d <= 120; d++) {
+        fake_us = 10 * min_us + d * day_us + 1000;   /* a press d days after the forget */
+        uint32_t start = mg_now_ms();
+        fake_us += 5000000;   /* saved 5 s later */
+        if (clip_stale(start)) {
+            printf("a clip recorded %d days after the forget: not saved\n", d);
+            bad++;
+        }
+    }
+    printf("%d\n", bad);
+    return 0;
+}
+"""
+
+    def test_clips_after_a_forget_are_saved_whatever_the_uptime(self) -> None:
+        ble = (MG / "mg_ble.c").read_text()
+
+        def fn(head: str) -> str:
+            i = ble.index(head)
+            return ble[i:ble.index("\n}\n", i) + 3]
+        decl = "".join(l + "\n" for l in ble.splitlines() if re.match(r"static \w+ s_forg(et_ms|ot);", l))
+        marks = "".join(l + "\n" for l in fn("bool mg_ble_queue_forget(const char *why)").splitlines()
+                        if re.match(r"\s+s_forg(et_ms|ot) = ", l))
+        self.assertEqual((decl.count("\n"), marks.count("\n")), (2, 2), decl + marks)
+        src = (self.DRIVER.replace("@NOW@", fn("uint32_t mg_now_ms(void)\n{")).replace("@DECL@", decl)
+               .replace("@MARKS@", marks).replace("@STALE@", fn("static bool clip_stale(uint32_t start_ms)\n{")))
+        with tempfile.TemporaryDirectory(prefix="mg-clip-") as t:
+            Path(t, "d.c").write_text(src)
+            cc = shlex.split(os.environ.get("CC", "cc"))
+            r = subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                                *sanitizer_flags(), str(Path(t, "d.c")), "-o", str(Path(t, "d"))],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = subprocess.run([str(Path(t, "d"))], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines()[-1], "0", r.stdout)
+
 class CommandsThatDecideTheDataApplyInLine(unittest.TestCase):
     """mg_ble.c's GATT write callback (mg_access, compiled from the glue itself with the real mg_proto_at_write
     and mg_proto.h; the stack, the lock and the proto's entry points faked): a Control write whose first two bytes
@@ -270,6 +340,8 @@ class CommandsThatDecideTheDataApplyInLine(unittest.TestCase):
 #define BLE_ATT_ERR_INSUFFICIENT_AUTHOR 0x08
 #define BLE_ATT_ERR_UNLIKELY 0x0e
 #define BLE_ATT_ERR_INSUFFICIENT_RES 0x11
+/* Mbed TLS */
+static void mbedtls_platform_zeroize(void *p, size_t n) { volatile unsigned char *q = p; while (n--) *q++ = 0; }
 struct os_mbuf { uint8_t d[BLE_ATT_MTU_MAX]; uint16_t n; };
 #define OS_MBUF_PKTLEN(om) ((om)->n)
 struct ble_gatt_access_ctxt { uint8_t op; struct os_mbuf *om; };
@@ -582,6 +654,22 @@ class MgBleTest(unittest.TestCase):
                              "held turn, hold full (C6, 32 KB): stopped at frame 546",
                              "held turn, bench switch: proven, live at the client's ready",
                              "held turn, unproven central asks: request_status says the pre-capture type",
+                             "held turn, an earlier capture's output past its bound in front of it: discarded and "
+                             "counted (6 frames); the turn kept whole: a clip of its 20 frames, or live alone at the match",
+                             "held turn, the earlier capture released 1 ms before its bound, the stack full past "
+                             "it: never discarded; it drains whole (frames 104-109, button_up, stop_mic), then the "
+                             "turn live at push-to-talk on (20 frames)",
+                             "held turn, a retry challenge's answer held across the earlier capture's bound, the "
+                             "turn taken at its deadline: the earlier capture discarded at its bound, counted once; "
+                             "the take keeps its bound (a pump past it, none, the bound still ahead); nothing of it "
+                             "after the proof",
+                             "held turn, the earlier capture discarded at its bound: its bound spent, the turn bound "
+                             "only by its own end: recording on as the clip queue stops fitting, or with none past a "
+                             "retry challenge's bound, then live whole; ended, the queue turned off: live at "
+                             "push-to-talk on, or discarded and counted once at its own bound",
+                             "held turn, a challenge before its capture began, no clip queue: no bound for it while "
+                             "it records (3.5 s, whole); its own from its end: kept 1 ms before it, discarded and "
+                             "counted once at it, or live whole once the client is ready",
                              "PASS held live turn"):
                     self.assertIn(line, out)
 
@@ -738,8 +826,9 @@ class MgBleTest(unittest.TestCase):
         poll = inp[inp.index("unsigned own = muse_board->poll_buttons();"):]
         self.assertLess(poll.index("muse_input_press(MUSE_PRESS_KEY);"), poll.index("unsigned keys = own | bench_talk();"))
         self.assertEqual(inp.count("muse_input_press(MUSE_PRESS_"), 1)
-        for f in ("muse_home.c", "muse_ui.c"):
-            self.assertIn("if (muse_touch_real()) {\n            muse_input_press(MUSE_PRESS_PANEL);", (muse / f).read_text(), f)
+        self.assertIn("if (muse_touch_real()) {\n            muse_input_press(MUSE_PRESS_PANEL);", (muse / "muse_home.c").read_text())
+        # muse_ui.c's: a finger on the panel's own indev, never the cable mirror's (touch_real()).
+        self.assertIn("if (touch_real()) {\n            muse_input_press(MUSE_PRESS_PANEL);", (muse / "muse_ui.c").read_text())
         touch = (muse / "muse_touch.c").read_text()
         self.assertLess(touch.index("s_real = scripted < 0;"), touch.index("if (scripted >= 0) {"))
         ble = (MG / "mg_ble.c").read_text()
@@ -763,6 +852,48 @@ class MgBleTest(unittest.TestCase):
         self.assertLess(req.index("req->requested = false;"), req.index("bool r = req->requested"))
         proto = (MG / "mg_proto.h").read_text()
         self.assertIn("int64_t press_ms;", proto)
+
+    def test_the_player_says_when_a_stopped_stream_is_written_out(self) -> None:
+        # A stop (stop_streaming drop, a disconnect) sets the stream idle at once, but the playback task still
+        # writes the chunk it popped and then the tail. It holds s_play.writing from any look at a live stream until
+        # that tail is out, set and cleared under mg_lock, and mg_proto_claim_audio_idle() (mg_proto_harness) won't
+        # claim the speaker for a sound meanwhile: one writer at a time. The other way round, a stream held for the
+        # device's sound opens no decoder (held is checked before fresh; DONE isn't held, so a fresh DONE stream is
+        # finished before fresh too), and one that never played writes no tail
+        # while the device's claim, read under mg_lock, has the speaker. The loop itself isn't run on the host.
+        ble = (MG / "mg_ble.c").read_text()
+        player = ble[ble.index("static void player(void *arg)"):]
+        player = player[:player.index("\n}\n")]
+        top = player.index("mg_play_state_t state = s_play.state;")
+        lock = player.rindex("mg_lock();", 0, top)
+        unlock = player.index("mg_unlock();", top)
+        self.assertIn("if (state != MG_PLAY_IDLE) {\n            s_play.writing = true;", player[top:top + 200])
+        self.assertIn("bool claimed = mg_proto_speaker_claimed(&s_proto);", player[lock:unlock])
+        guard = "for (int i = 0; (spoke || !claimed) && i < MG_PLAY_TAIL_CHUNKS; i++)"
+        self.assertEqual(player.count("MG_PLAY_TAIL_CHUNKS"), 2)
+        self.assertEqual(player.count(guard), 2)
+        dropped = player.index("/* Dropped, or replaced by a new stream. */")
+        tail = player.index(guard, dropped)
+        cleared = player.index("s_play.writing = false;")
+        self.assertLess(tail, cleared)
+        self.assertEqual(player.count("s_play.writing = false;"), 1)
+        self.assertEqual(player.rindex("mg_lock();", 0, cleared), player.index("if (state == MG_PLAY_IDLE) {", tail) +
+                         len("if (state == MG_PLAY_IDLE) {\n            "))
+        self.assertLess(player.index("        if (held) {\n"), player.index("        if (fresh) {\n"))
+        self.assertNotIn("held && !fresh", player)
+        # DONE with no decoder gets finished, with its stream rechecked under the lock, before any decoder opens.
+        done = player.index("        if (fresh && state == MG_PLAY_DONE) {")
+        self.assertLess(done, player.index("        if (fresh) {"))
+        block = player[done:player.index("        if (fresh) {", done)]
+        self.assertIn("s_play.stream == stream && s_play.state == MG_PLAY_DONE", block)
+        self.assertIn("mg_proto_stream_finished(&s_proto);", block)
+        self.assertNotIn("dec = malloc(", block)
+        fresh = player[player.index("        if (fresh) {\n"):]
+        self.assertIn("spoke = false;", fresh[:fresh.index("dec = malloc(")])
+        self.assertEqual(player.count("spoke = true;"), 4)
+        for write in ("speaker(fifo, whole);\n            spoke = true;", "speaker(fifo, padded);\n                spoke = true;"):
+            self.assertIn(write, player)
+        self.assertIn("mg_play_active(p->cfg.play) || p->cfg.play->writing", (MG / "mg_proto.c").read_text())
 
     def test_update_fifo_survives_its_index_wrap(self) -> None:
         # The SMP glue's FIFO (mg_fifo.h): free-running uint32 byte counts on a 2,738-byte ring. Started just short

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "muse_ble.h"
@@ -35,10 +36,13 @@ void sim_services_set_wifi(muse_wifi_state_t state, const char *ssid);
 void sim_services_set_ble(muse_ble_state_t state, const char *name, uint32_t passkey);
 void sim_services_set_paired(bool paired);
 bool sim_services_paired(void);
-void sim_services_set_chat_status(muse_hatch_state_t state, const char *detail);
+/* The hold region's press as the voice task would hear it (muse_input_touch_talk). */
+bool sim_services_touch_talk(void);
+void sim_services_set_chat_status(muse_chat_state_t state, const char *detail);
 void sim_services_set_link_state(muse_link_state_t state);
 void sim_services_set_brightness(int pct);
 void sim_services_set_speaker(bool on);
+void sim_services_set_sound(bool on);
 /* A speaker change, and who made it (sim_stubs.c keeps the count). */
 void sim_stubs_count_volume(muse_vol_by_t by);
 
@@ -60,3 +64,5 @@ void sim_haptics_poll(void);
 extern unsigned sim_stubs_settings_writes;
 
 void sim_services_set_call(bool on);
+/* The call caption page the UI asked for (muse_voice_call_set_page), 0 if it hasn't. */
+size_t sim_services_call_page(void);

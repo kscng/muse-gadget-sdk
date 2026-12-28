@@ -72,6 +72,7 @@
 #include "muse_audio.h"
 #include "muse_audio_dma.h"
 #include "muse_board.h"
+#include "muse_lcd_touch_read.h"
 #include "muse_settings.h"
 #include "muse_lcd_bands.h"
 #include "muse_mem.h"
@@ -354,7 +355,8 @@ static lv_display_t *display_start(lv_indev_t **touch)
     tp_io_cfg.transaction_timeout_ms = 100;   /* 0 waits forever, under the LVGL lock */
     if (esp_lcd_new_panel_io_i2c(s_i2c, &tp_io_cfg, &tp_io) == ESP_OK &&
         esp_lcd_touch_new_i2c_cst9220(tp_io, &tp_cfg, &s_tp) == ESP_OK) {
-        const esp_lv_adapter_touch_config_t touch_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+        esp_lv_adapter_touch_config_t touch_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+        touch_cfg.callbacks.custom_touch_read = muse_lcd_touch_read;   /* a failed read is no lift */
         *touch = esp_lv_adapter_register_touch(&touch_cfg);
     } else {
         ESP_LOGW(TAG, "touch controller not answering: no touch");
@@ -473,7 +475,8 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 /* AI is talk, BOOT is aux. */
 static unsigned poll_buttons(void)
 {
-    return muse_gpio_button_poll(&s_ai) | muse_gpio_button_poll(&s_boot) << 2;
+    unsigned ai = muse_input_press_seen_for(muse_gpio_button_poll(&s_ai));   /* each key's press its own */
+    return ai | muse_input_press_seen_for(muse_gpio_button_poll(&s_boot) << 2);
 }
 
 static void wait_buttons(int timeout_ms)
@@ -619,6 +622,7 @@ static void safe_display_off(void)
 
 static const muse_board_t s_board = {
     .name = "Espressif ESP-Mosaico",
+    .oled = true,   /* self-lit panel: Appearance defaults to Dark */
     .width = LCD_RES, .height = LCD_RES, .round = false, .no_ring = true, .touch = true, .diagonal_in = 2.16f,
     .panel_w_mm = 38.8,   /* derived from the 2.16" square */
     .corner_px = 70,   /* the panel's visible corner radius, from desk photos of the mic ring at 50-80 (>ring.corner=N): its inner edge follows it */

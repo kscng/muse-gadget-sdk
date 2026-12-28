@@ -71,10 +71,9 @@ class StreamingRequest:
         return self._ended
 
     def fail(self, error: Exception) -> None:
+        # The chunks already received stay: the reader gets them before the error.
         if self._error is None:
             self._error = error
-        self._chunks.clear()
-        self._bytes = 0
         self._changed.set()
 
     def on_frame(self, frame) -> None:
@@ -130,13 +129,14 @@ class StreamingRequest:
             raise ConnectionError("request stream closed")
 
     async def read(self) -> bytes | None:
-        """Next nonempty response chunk, or None at clean EOF."""
+        """Next nonempty response chunk, or None at clean EOF. Chunks received
+        before the stream failed come first, then the failure raises."""
         while True:
-            self._check()
-            if self._chunks:
+            if self._chunks and not self._closed:
                 chunk = self._chunks.popleft()
                 self._bytes -= len(chunk)
                 return chunk
+            self._check()
             if self._ended:
                 return None
             self._changed.clear()
@@ -241,7 +241,9 @@ async def read_ndjson(stream, *, max_line_bytes: int = MAX_LINE_BYTES):
             if newline >= 0:
                 if pending.strip():
                     try:
-                        record = json.loads(pending)
+                        # json.loads(bytes) also accepts UTF-16/32 and surrogate
+                        # encodings. Decode explicitly, retaining UTF-8 BOM tolerance.
+                        record = json.loads(pending.decode("utf-8-sig"))
                     except (ValueError, UnicodeError, RecursionError) as exc:
                         raise ValueError("invalid NDJSON record") from exc
                     if not isinstance(record, dict):

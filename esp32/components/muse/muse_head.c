@@ -4,11 +4,12 @@
  * serial servos on UART1 (TX GPIO6, RX GPIO7, 1 Mbaud), ID 1 yaw and ID 2
  * pitch, powered through pin 0 ("VM EN") of a PY32 I2C expander at 0x6F.
  * One servo step is 0.3125 degrees; the zero positions are per unit.
- * A Si12T (0x68) reads the three-zone touch strip on top of the head. (The 12 RGB
- * LEDs on the same PY32 stayed dark on this unit, so there is no LED code.)
+ * A Si12T (0x68) reads the three-zone touch strip on top of the head. The 12 RGB LEDs
+ * are on the same PY32 and need the body's 5 V (muse_body_power.c).
  */
 #include "muse_head.h"
 #include "muse_head_tone.h"
+#include "muse_body_power.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -33,6 +34,11 @@
 #define PY32_REG_OUT_L 0x05
 #define PY32_REG_PU_L 0x09
 #define PY32_REG_PD_L 0x0B
+#define PY32_REG_DRV_L 0x13   /* 1 = open drain */
+#define PY32_REG_LED_CFG 0x24   /* LED count; bit 6 shows the RAM */
+#define PY32_REG_LED_RAM 0x30   /* RGB565, low byte first */
+#define LED_COUNT 12
+#define LED_MAX 168             /* as bright as M5Stack's firmware drives them */
 #define SERVO_EN_BIT 0x01     /* pin 0 */
 
 #define SERVO_UART UART_NUM_1
@@ -119,6 +125,78 @@ static void servo_move(uint8_t id, int zero, float deg, int ms)
     scs_write(id, REG_GOAL_POS, d, 6);
 }
 
+
+/* ---- LEDs ---- */
+
+static bool s_leds;                     /* the body's 5 V is on */
+static portMUX_TYPE s_light_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_light_rgb;            /* Muse's colour, held until s_light_until_us */
+static int64_t s_light_until_us;
+
+static bool leds_write(uint32_t rgb)
+{
+    uint16_t c = (uint16_t)(((rgb >> 8) & 0xF800) | ((rgb >> 5) & 0x07E0) | ((rgb >> 3) & 0x001F));
+    uint8_t ram[1 + LED_COUNT * 2] = { PY32_REG_LED_RAM };
+    for (int i = 0; i < LED_COUNT; i++) {
+        ram[1 + i * 2] = (uint8_t)c;
+        ram[2 + i * 2] = (uint8_t)(c >> 8);
+    }
+    const uint8_t show[2] = { PY32_REG_LED_CFG, LED_COUNT | 0x40 };
+    return i2c_master_transmit(s_py32, ram, sizeof(ram), 100) == ESP_OK &&
+           i2c_master_transmit(s_py32, show, sizeof(show), 100) == ESP_OK;
+}
+
+static uint32_t rgb_of(float r, float g, float b)
+{
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+/* Muse's colour while it's held, else upstream's status colours: blue listening, purple thinking, turquoise speaking. */
+static void leds_update(muse_mode_t mode)
+{
+    static uint32_t shown;
+    if (!s_leds) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    float t = now / 1e6f;
+    uint32_t c = 0;
+    taskENTER_CRITICAL(&s_light_lock);
+    bool held = now < s_light_until_us;
+    uint32_t colour = s_light_rgb;
+    taskEXIT_CRITICAL(&s_light_lock);
+    if (mode == MUSE_MODE_OFF) {
+        c = 0;
+    } else if (held) {
+        c = colour;
+    } else if (mode == MUSE_MODE_LISTENING) {
+        float p = 0.6f + 0.4f * sinf(t * 3.5f);
+        c = rgb_of(0, 25 * p, 90 * p);
+    } else if (mode == MUSE_MODE_THINKING) {
+        float p = 0.5f + 0.5f * sinf(t * 4.0f);
+        c = rgb_of(70 * p, 15 * p, 75 * p);
+    } else if (mode == MUSE_MODE_SPEAKING) {
+        float v = 35 + 75 * fminf(1.0f, muse_state_level());
+        c = rgb_of(0, v, v * 0.75f);
+    }
+    if (c != shown && leds_write(c)) {
+        shown = c;
+    }
+}
+
+bool muse_head_lights(int r, int g, int b, int hold_s)
+{
+    if (!s_leds) {
+        return false;
+    }
+    uint32_t c = ((uint32_t)(r * LED_MAX / 255) << 16) | ((uint32_t)(g * LED_MAX / 255) << 8) |
+                 (uint32_t)(b * LED_MAX / 255);
+    taskENTER_CRITICAL(&s_light_lock);
+    s_light_rgb = c;
+    s_light_until_us = hold_s > 0 ? esp_timer_get_time() + hold_s * 1000000LL : 0;
+    taskEXIT_CRITICAL(&s_light_lock);
+    return true;
+}
 
 /* ---- Touch strip ---- */
 
@@ -234,7 +312,8 @@ static void body_task(void *arg)
     (void)arg;
     bool was_touched = false;
     int64_t touch_since = 0, prox_at_us = 0, prox_log_us = 0, prox_ready_us = 0, prox_probe_us = 0;
-    int baseline = -1, near_count = 0;
+    float baseline = -1;
+    int near_count = 0;
     vTaskDelay(pdMS_TO_TICKS(5000));   /* the touch strip settles on its baseline first */
     for (;;) {
         uint8_t tv = 0;
@@ -259,12 +338,13 @@ static void body_task(void *arg)
         if (CONFIG_MUSE_STACKCHAN_PROX_DELTA > 0 && s_prox_ok && now - prox_at_us >= 100000 && prox_read(&pv)) {
             prox_at_us = now;
             if (baseline < 0) baseline = pv;
-            int delta = pv - baseline;
-            if (delta < 15) {
-                baseline += (pv - baseline) / 32;   /* follows the room's own reflection slowly */
-            } else if (now - prox_log_us > 400000) {
+            int delta = pv - (int)baseline;
+            /* Follows the room's own reflection: quickly when close to it, and still slowly when far, so a bad first
+             * reading (the sensor reads 0 as it starts) doesn't leave the room's normal level looking like a hand. */
+            baseline += (pv - baseline) / (delta < 15 ? 32.0f : 256.0f);
+            if (delta >= 15 && now - prox_log_us > 400000) {
                 prox_log_us = now;
-                ESP_LOGI(TAG, "prox %d (room %d, +%d, need +%d)", pv, baseline, delta, CONFIG_MUSE_STACKCHAN_PROX_DELTA);
+                ESP_LOGI(TAG, "prox %d (room %d, +%d, need +%d)", pv, (int)baseline, delta, CONFIG_MUSE_STACKCHAN_PROX_DELTA);
             }
             near_count = delta >= CONFIG_MUSE_STACKCHAN_PROX_DELTA ? near_count + 1 : 0;
             muse_mode_t m = muse_state_mode(NULL);
@@ -334,6 +414,7 @@ static void head_task(void *arg)
     for (;;) {
         float secs = 0;
         muse_mode_t mode = muse_state_mode(&secs);
+        leds_update(mode);
         if (muse_state_asleep() || mode == MUSE_MODE_OFF) {   /* screen off: settle at rest, then go limp */
             if (!slept) {
                 slept = true;
@@ -423,6 +504,19 @@ esp_err_t muse_head_init(i2c_master_bus_handle_t bus)
         ESP_LOGW(TAG, "servo power on failed: %s", esp_err_to_name(err));
         return err;
     }
+
+    s_leds = muse_body_power_on();
+    if (s_leds) {
+        /* The LEDs' data line is the PY32's pin 13: an output, pulled up, push-pull. */
+        py32_set_bit(PY32_REG_DIR_L + 1, 0x20, true);
+        py32_set_bit(PY32_REG_PU_L + 1, 0x20, true);
+        py32_set_bit(PY32_REG_DRV_L + 1, 0x20, false);
+        const uint8_t count[2] = { PY32_REG_LED_CFG, LED_COUNT };
+        s_leds = i2c_master_transmit(s_py32, count, sizeof(count), 100) == ESP_OK;
+        vTaskDelay(pdMS_TO_TICKS(50));
+        s_leds = s_leds && leds_write(0);
+    }
+    ESP_LOGI(TAG, "LEDs %s", s_leds ? "ready" : "off");
 
     uart_config_t uc = {
         .baud_rate = SERVO_BAUD,

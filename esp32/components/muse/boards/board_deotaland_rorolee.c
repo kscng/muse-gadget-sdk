@@ -52,6 +52,7 @@
 
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_press_order.h"   /* muse_input_press_seen_for() */
 #include "muse_lvgl_hold.h"   /* every pause bounded (muse_lvgl_hold.h) */
 #include "muse_mem.h"
 
@@ -246,6 +247,9 @@ static esp_err_t draw_turned(lv_display_t *disp, esp_lcd_panel_handle_t panel, i
         }
     }
     const esp_err_t err = lv_display_flush_is_last(disp) ? send_frame() : ESP_OK;
+    if (err != ESP_OK) {
+        muse_display_fault();               /* the frame isn't on the panel */
+    }
     lv_display_flush_ready(disp);           /* the transfers are over */
     return err;
 }
@@ -303,8 +307,6 @@ static esp_err_t init(void)
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_talk, TALK_GPIO), TAG, "talk button");
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_aux, AUX_GPIO), TAG, "aux button");
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_up, UP_GPIO), TAG, "up button");
-    /* BOOT, if it woke the board from power-off, is still down; don't count it. */
-    s_talk.pressed = gpio_get_level(TALK_GPIO) == 0;
     return ESP_OK;
 }
 
@@ -481,8 +483,11 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 
 static unsigned poll_buttons(void)
 {
-    unsigned up = (muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS) ? MUSE_BTN_UP : 0;
-    return muse_gpio_button_poll(&s_talk) | muse_gpio_button_poll(&s_aux) << 2 | up;
+    /* Each key's press counts from its own key's evidence. */
+    unsigned up = muse_input_press_seen_for((muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS) ? MUSE_BTN_UP : 0);
+    unsigned talk = muse_input_press_seen_for(muse_gpio_button_poll(&s_talk));
+    unsigned aux = muse_input_press_seen_for(muse_gpio_button_poll(&s_aux) << 2);
+    return talk | aux | up;
 }
 
 static void wait_buttons(int timeout_ms)
@@ -538,6 +543,7 @@ static esp_err_t power_off(void)
 
 static const muse_board_t s_board = {
     .name = "Deotaland RoRoLee",
+    .oled = true,   /* self-lit panel: Appearance defaults to Dark */
     .width = UI_W,
     .height = UI_H,
     .round = false,

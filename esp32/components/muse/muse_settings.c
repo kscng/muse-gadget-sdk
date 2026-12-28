@@ -22,6 +22,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
@@ -30,6 +31,9 @@
 #endif
 
 #include "muse_link.h"
+#if CONFIG_MUSE_SCREEN_ROTATION
+#include "muse_rotation.h"
+#endif
 #include "muse_owner_keys.h"
 #include "muse_server_hosts.h"
 
@@ -48,6 +52,7 @@ static struct {
     uint16_t sleep_s;
     bool sleep_charged;   /* Display > Sleep when charged: true = Always (the default), false = Never */
     uint8_t talk;       /* muse_talk_mode_t */
+    uint8_t rotation;   /* Display > Rotation: clockwise quarter turns */
     bool haptics;       /* the motor's buzz at the talk threshold */
     bool developer;     /* Developer mode: off by default */
     uint8_t text_size;
@@ -58,12 +63,18 @@ static struct {
     char host[MUSE_HOST_MAX + 1];
     char vm[MUSE_VM_MAX + 1];
     char token[MUSE_TOKEN_MAX + 1];
+    char chat_sid[MUSE_CHAT_SESSION_MAX + 1];   /* the side chat turns go to; "": the main chat */
+    char side_sid[MUSE_CHAT_SESSION_MAX + 1];   /* the last side chat, to switch back to */
 } s = {
     .volume = CONFIG_MUSE_DEFAULT_VOLUME,
     .speaker_on = true,
     .mic_gain = MUSE_MIC_GAIN_TUNED,
     .brightness = 100,
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    .sleep_s = 300,   /* 5 min on battery; USB keeps its screen on (muse_board_t.screen_on_external_power) */
+#else
     .sleep_s = 120,   /* desk and dev boards: 2 min */
+#endif
     .sleep_charged = true,
     .talk = MUSE_TALK_BUTTON,   /* "Button only" by default; boards without the choice ignore it */
     .haptics = true,
@@ -73,9 +84,18 @@ static struct {
 };
 
 static SemaphoreHandle_t s_lock;
+#if CONFIG_MUSE_BRIGHTNESS_FLOOR
+static int s_brightness_min = 10;   /* muse_settings_set_brightness_min */
+#define BRIGHTNESS_MIN s_brightness_min
+#else
+#define BRIGHTNESS_MIN 10
+#endif
 /* StopWatch samples this at the next press, never during an active call. */
 static atomic_bool s_voice_notes;
 #if CONFIG_MUSE_MOTION_GESTURES
+#if CONFIG_MUSE_SCREEN_ROTATION
+static atomic_int s_rotation = MUSE_ROTATE_AUTO, s_upright;
+#endif
 static atomic_bool s_lift_wake, s_face_down_quiet;
 #endif
 #if CONFIG_MUSE_APP_VIEW
@@ -83,6 +103,8 @@ static bool s_apps_on;
 #endif
 #if CONFIG_MUSE_UI_THEME
 static atomic_uint s_theme;
+static atomic_bool s_theme_chosen;                        /* a stored choice; none: the panel's default */
+static atomic_uint s_theme_default = MUSE_THEME_AUTO;     /* muse_settings_set_theme_default */
 #endif
 static nvs_handle_t s_nvs;
 static muse_setting_cb_t s_listener;
@@ -174,6 +196,39 @@ static void load_text_size(void)
     }
 }
 
+static void chat_set_ram(const char *id);
+/* A session id as the Linux client takes one: letters, digits and dashes, at most MUSE_CHAT_SESSION_MAX. It goes into
+ * request bodies as it is (muse_chat_session.cpp), so one read from flash is checked too. */
+static bool session_id_ok(const char *id)
+{
+    size_t n = strnlen(id, MUSE_CHAT_SESSION_MAX + 1);
+    if (n > MUSE_CHAT_SESSION_MAX) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = id[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Settings > Chat's choice as stored; an id that isn't one is the main chat (or no side chat to switch back to). */
+static void load_chat(void)
+{
+    char id[MUSE_CHAT_SESSION_MAX + 1] = "";
+    load_str("side_sid", id, sizeof(id));
+    if (session_id_ok(id)) {
+        strlcpy(s.side_sid, id, sizeof(s.side_sid));
+    }
+    id[0] = '\0';
+    load_str("chat_sid", id, sizeof(id));
+    if (session_id_ok(id)) {
+        chat_set_ram(id);
+    }
+}
+
 esp_err_t muse_settings_init(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -194,11 +249,16 @@ esp_err_t muse_settings_init(void)
     uint8_t b;
 #if CONFIG_MUSE_MOTION_GESTURES
     if (nvs_get_u8(s_nvs, "lift_wake", &b) == ESP_OK) atomic_store(&s_lift_wake, b != 0);
+#if CONFIG_MUSE_SCREEN_ROTATION
+    if (nvs_get_u8(s_nvs, "orientation", &b) == ESP_OK && b <= MUSE_ROTATE_AUTO) atomic_store(&s_rotation, b);
+    if (nvs_get_u8(s_nvs, "upright", &b) == ESP_OK && b < 4) atomic_store(&s_upright, b);
+#endif
     if (nvs_get_u8(s_nvs, "face_quiet", &b) == ESP_OK) atomic_store(&s_face_down_quiet, b != 0);
 #endif
 #if CONFIG_MUSE_UI_THEME
-    b=MUSE_THEME_AUTO;load_u8("ui_theme_v1",&b);
-    atomic_store(&s_theme,b<=MUSE_THEME_LIGHT?b:MUSE_THEME_AUTO);
+    bool theme_chosen = nvs_get_u8(s_nvs, "ui_theme_v1", &b) == ESP_OK && b <= MUSE_THEME_LIGHT;
+    atomic_store(&s_theme, theme_chosen ? b : MUSE_THEME_AUTO);
+    atomic_store(&s_theme_chosen, theme_chosen);
 #endif
 #if CONFIG_MUSE_AVATAR_SYNC
     b = MUSE_AVATAR_BUILTIN;
@@ -221,6 +281,9 @@ esp_err_t muse_settings_init(void)
         s.sleep_charged = b != 0;
     }
     load_u8("talk", &s.talk);
+    load_chat();
+    load_u8("rotation", &s.rotation);
+    s.rotation &= 3;
     if (s.talk > MUSE_TALK_BUTTON) {
         s.talk = MUSE_TALK_BUTTON;
     }
@@ -259,7 +322,7 @@ esp_err_t muse_settings_init(void)
 
     s.volume = clampi(s.volume, 0, 100);
     s.mic_gain = clampi(s.mic_gain, 0, MUSE_MIC_GAIN_MAX);
-    s.brightness = clampi(s.brightness, 10, 100);
+    s.brightness = clampi(s.brightness, BRIGHTNESS_MIN, 100);
     ESP_LOGI(TAG, "vol %d%s, mic %d dB, bright %d, sleep %ds, wifi %s (%s), ble %s, muse %s",
              s.volume, s.speaker_on ? "" : " (speaker off)", s.mic_gain, s.brightness, s.sleep_s, s.wifi_on ? "on" : "off",
              "network saved by Link", s.ble_on ? "on" : "off", s.token[0] ? "token set" : "no token");
@@ -272,19 +335,32 @@ void muse_settings_set_listener(muse_setting_cb_t cb)
 }
 
 #if CONFIG_MUSE_UI_THEME
-muse_theme_mode_t muse_settings_theme(void) {return (muse_theme_mode_t)atomic_load(&s_theme);}
+muse_theme_mode_t muse_settings_theme(void) {
+    return (muse_theme_mode_t)(atomic_load(&s_theme_chosen)?atomic_load(&s_theme):atomic_load(&s_theme_default));
+}
+void muse_settings_set_theme_default(muse_theme_mode_t mode) {
+    if(mode>=MUSE_THEME_AUTO && mode<=MUSE_THEME_LIGHT)atomic_store(&s_theme_default,(unsigned)mode);
+}
 esp_err_t muse_settings_set_theme(muse_theme_mode_t mode) {
     if(mode<MUSE_THEME_AUTO || mode>MUSE_THEME_LIGHT)return ESP_ERR_INVALID_ARG;
     esp_err_t error=ESP_OK;
     LOCKED({
-        if((unsigned)mode!=atomic_load(&s_theme)) {
+        if(!atomic_load(&s_theme_chosen) || (unsigned)mode!=atomic_load(&s_theme)) {
             error=nvs_set_u8(s_nvs,"ui_theme_v1",(uint8_t)mode);
             if(error==ESP_OK)error=nvs_commit(s_nvs);
-            if(error==ESP_OK)atomic_store(&s_theme,(unsigned)mode);
-            else {
+            if(error==ESP_OK) {
+                atomic_store(&s_theme,(unsigned)mode);
+                atomic_store(&s_theme_chosen,true);
+            } else if(atomic_load(&s_theme_chosen)) {
                 /* Do not let a later unrelated settings commit persist a
                  * theme value whose failed commit was rolled back in RAM. */
                 nvs_set_u8(s_nvs,"ui_theme_v1",(uint8_t)atomic_load(&s_theme));
+            } else {
+                /* Best-effort removal after a failed first write; RAM stays on the panel default. */
+                esp_err_t erase_err=nvs_erase_key(s_nvs,"ui_theme_v1");
+                if(erase_err!=ESP_OK && erase_err!=ESP_ERR_NVS_NOT_FOUND) {
+                    ESP_LOGW(TAG,"ui_theme_v1 erase failed: %s",esp_err_to_name(erase_err));
+                }
             }
         }
     });
@@ -342,12 +418,142 @@ int muse_settings_sleep_s(void) { return s.sleep_s; }
 bool muse_settings_sleep_when_charged(void) { return s.sleep_charged; }
 muse_talk_mode_t muse_settings_talk_mode(void) { return (muse_talk_mode_t)s.talk; }
 bool muse_settings_haptics(void) { return s.haptics; }
+int muse_settings_rotation(void) { return s.rotation; }
+
+/* The turn this boot runs, back in NVS over a write that can't be shown to have landed. */
+static void rotation_put_back(void)
+{
+    nvs_set_u8(s_nvs, "rotation", s.rotation);
+    nvs_commit(s_nvs);
+}
+
+esp_err_t muse_settings_set_rotation(int quarter_turns)
+{
+    const uint8_t want = (uint8_t)(quarter_turns & 3);
+    esp_err_t err = nvs_set_u8(s_nvs, "rotation", want);
+    if (err == ESP_ERR_NVS_REMOVE_FAILED) {
+        err = ESP_OK;   /* written: only the old record stayed (as token_store) */
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(s_nvs);
+    }
+    if (err != ESP_OK) {
+        rotation_put_back();   /* undo a write that landed anyway; the read below decides */
+    }
+    uint8_t stored = 0;
+    esp_err_t read = nvs_get_u8(s_nvs, "rotation", &stored);
+    if (read == ESP_ERR_NVS_NOT_FOUND) {
+        stored = 0;   /* no key: muse_settings_init keeps upright */
+    } else if (read != ESP_OK) {
+        if (err == ESP_OK) {
+            rotation_put_back();   /* written but unconfirmed: "Not saved" mustn't turn the next boot */
+        }
+        return read;   /* the turn this boot runs stands */
+    }
+    s.rotation = stored & 3;
+    return s.rotation == want ? ESP_OK : err != ESP_OK ? err : ESP_FAIL;
+}
 
 void muse_settings_set_talk_mode(muse_talk_mode_t mode)
 {
     s.talk = mode <= MUSE_TALK_BUTTON ? mode : MUSE_TALK_BUTTON;
     save_u8("talk", s.talk);
     notify(MUSE_SETTING_TALK);
+}
+
+void muse_settings_chat_session(char *out, size_t n)
+{
+    if (s_lock) {
+        LOCKED(strlcpy(out, s.chat_sid, n));
+    } else {
+        strlcpy(out, s.chat_sid, n);
+    }
+}
+
+void muse_settings_side_chat(char *out, size_t n)
+{
+    if (s_lock) {
+        LOCKED(strlcpy(out, s.side_sid, n));
+    } else {
+        strlcpy(out, s.side_sid, n);
+    }
+}
+
+/* Settings > Chat's choice in RAM: "" the main chat; a side chat is also the one to switch back to. */
+static void chat_set_ram(const char *id)
+{
+    strlcpy(s.chat_sid, id, sizeof(s.chat_sid));
+    if (id[0]) {
+        strlcpy(s.side_sid, id, sizeof(s.side_sid));
+    }
+}
+
+/* Stores Settings > Chat's choice as RAM holds it, under s_lock: what a restart chooses. */
+static void chat_store(void)
+{
+    esp_err_t err = nvs_set_str(s_nvs, "chat_sid", s.chat_sid);
+    if ((err == ESP_OK || err == ESP_ERR_NVS_REMOVE_FAILED) && s.side_sid[0]) {
+        err = nvs_set_str(s_nvs, "side_sid", s.side_sid);
+    }
+    if (err == ESP_OK || err == ESP_ERR_NVS_REMOVE_FAILED) {
+        err = nvs_commit(s_nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "chat not saved (a restart goes back to the last one saved): %s", esp_err_to_name(err));
+    }
+}
+
+bool muse_settings_set_chat_session(const char *id)
+{
+    if (!id || !session_id_ok(id)) {
+        return false;
+    }
+    if (!s_lock) {
+        chat_set_ram(id);   /* no store opened (muse_settings_init failed): this boot only */
+        return true;
+    }
+    LOCKED({
+        chat_set_ram(id);
+        chat_store();
+    });
+    return true;
+}
+
+/* muse_settings_replace_chat_session()'s store: a task with an internal stack, since the session's is in PSRAM,
+ * where a flash write asserts on boards that turn the cache off for one (no code in PSRAM, no flash auto-suspend:
+ * the Core2, the S3 LCD 1.28). It stores what RAM holds when it runs, under the lock the UI's own choice is stored
+ * under, so the last choice is the one kept. */
+static bool s_chat_storing;   /* under s_lock: a store task is started and hasn't stored yet */
+
+static void chat_store_task(void *arg)
+{
+    (void)arg;
+    LOCKED({
+        chat_store();
+        s_chat_storing = false;
+    });
+    vTaskDelete(NULL);
+}
+
+bool muse_settings_replace_chat_session(const char *was, const char *id)
+{
+    if (!was || !id || !id[0] || !session_id_ok(id) || !s_lock) {
+        return false;
+    }
+    bool replaced = false, start = false;
+    LOCKED({
+        if (!strcmp(s.chat_sid, was)) {
+            chat_set_ram(id);
+            replaced = true;
+            start = !s_chat_storing;
+            s_chat_storing = true;
+        }
+    });
+    if (start && xTaskCreate(chat_store_task, "muse_chat_save", 4096, NULL, 2, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "chat %s not saved (no task): this boot only", id);
+        LOCKED(s_chat_storing = false);
+    }
+    return replaced;
 }
 
 void muse_settings_set_haptics(bool on)
@@ -378,6 +584,20 @@ bool muse_settings_ble_on(void) { return s.ble_on; }
 bool muse_settings_voice_notes(void) { return atomic_load(&s_voice_notes); }
 #if CONFIG_MUSE_MOTION_GESTURES
 bool muse_settings_lift_wake(void) { return atomic_load(&s_lift_wake); }
+#if CONFIG_MUSE_SCREEN_ROTATION
+int muse_settings_orientation(void) { return atomic_load(&s_rotation); }
+int muse_settings_upright(void) { return atomic_load(&s_upright); }
+void muse_settings_set_orientation(int mode)
+{
+    if (mode < 0 || mode > MUSE_ROTATE_AUTO || atomic_exchange(&s_rotation, mode) == mode) return;
+    save_u8("orientation", mode);
+}
+void muse_settings_set_upright(int edge)
+{
+    if (edge < 0 || edge > 3 || atomic_exchange(&s_upright, edge) == edge) return;
+    save_u8("upright", edge);
+}
+#endif
 bool muse_settings_face_down_quiet(void) { return atomic_load(&s_face_down_quiet); }
 void muse_settings_set_lift_wake(bool on)
 {
@@ -425,22 +645,22 @@ void muse_settings_wifi(char ssid[MUSE_SSID_MAX + 1], char pass[MUSE_PASS_MAX + 
     });
 }
 
-void muse_settings_hatch_host(char out[MUSE_HOST_MAX + 1])
+void muse_settings_server_host(char out[MUSE_HOST_MAX + 1])
 {
     LOCKED(strlcpy(out, s.host, MUSE_HOST_MAX + 1));
 }
 
-void muse_settings_hatch_vm(char out[MUSE_VM_MAX + 1])
+void muse_settings_vm_id(char out[MUSE_VM_MAX + 1])
 {
     LOCKED(strlcpy(out, s.vm, MUSE_VM_MAX + 1));
 }
 
-void muse_settings_hatch_token(char out[MUSE_TOKEN_MAX + 1])
+void muse_settings_device_token(char out[MUSE_TOKEN_MAX + 1])
 {
     LOCKED(strlcpy(out, s.token, MUSE_TOKEN_MAX + 1));
 }
 
-size_t muse_settings_hatch_token_len(void)
+size_t muse_settings_device_token_len(void)
 {
     size_t n;
     LOCKED(n = strlen(s.token));
@@ -581,9 +801,18 @@ void muse_settings_set_mic_gain(int db)
     notify(MUSE_SETTING_MIC_GAIN);
 }
 
+#if CONFIG_MUSE_BRIGHTNESS_FLOOR
+void muse_settings_set_brightness_min(int pct)
+{
+    s_brightness_min = clampi(pct, 1, 100);
+}
+
+int muse_settings_brightness_min(void) { return s_brightness_min; }
+#endif
+
 void muse_settings_set_brightness(int pct)
 {
-    s.brightness = clampi(pct, 10, 100);
+    s.brightness = clampi(pct, BRIGHTNESS_MIN, 100);
     save_u8("bright", s.brightness);
     notify(MUSE_SETTING_BRIGHTNESS);
 }
@@ -645,7 +874,7 @@ void muse_settings_set_wifi(const char *ssid, const char *pass)
     notify(MUSE_SETTING_WIFI);
 }
 
-bool muse_settings_set_hatch_host(const char *host)
+bool muse_settings_set_server_host(const char *host)
 {
     if (!muse_server_noise_allowed(host)) {
         ESP_LOGW(TAG, "Muse server not allowed in this build; keeping the current one");
@@ -660,11 +889,11 @@ bool muse_settings_set_hatch_host(const char *host)
         strlcpy(s.host, next, sizeof(s.host));
         save_str(MUSE_SETTINGS_KEY_HOST, s.host);
     });
-    notify(MUSE_SETTING_HATCH);
+    notify(MUSE_SETTING_SERVER);
     return true;
 }
 
-void muse_settings_set_hatch_vm(const char *vm)
+void muse_settings_set_vm_id(const char *vm)
 {
     bool changes = false;
     LOCKED({ changes = strncmp(s.vm, vm ? vm : "", sizeof(s.vm) - 1) != 0; });
@@ -674,10 +903,10 @@ void muse_settings_set_hatch_vm(const char *vm)
         strlcpy(s.vm, vm ? vm : "", sizeof(s.vm));
         save_str(MUSE_SETTINGS_KEY_VM, s.vm);
     });
-    notify(MUSE_SETTING_HATCH);
+    notify(MUSE_SETTING_SERVER);
 }
 
-esp_err_t muse_settings_set_hatch_token(const char *token, bool append)
+esp_err_t muse_settings_set_device_token(const char *token, bool append)
 {
     esp_err_t err = ESP_OK;
     bool cleared = false, changes = false;
@@ -710,7 +939,7 @@ esp_err_t muse_settings_set_hatch_token(const char *token, bool append)
         cleared = err == ESP_OK && s.token[0] == '\0';
     });
     if (err == ESP_OK) {
-        notify(MUSE_SETTING_HATCH);
+        notify(MUSE_SETTING_SERVER);
     }
     if (err != ESP_ERR_INVALID_SIZE) {
         /* Stored or replaced, or a write the store may have half taken: a token that may be new. Cleared: none. */
@@ -734,6 +963,12 @@ bool muse_settings_wakeword_on(void)
         s_wakeword_loaded = true;
     }
     return s_wakeword_on;
+}
+
+bool muse_settings_wakeword_saved(void)
+{
+    uint8_t v = 0;
+    return s_nvs && nvs_get_u8(s_nvs, MUSE_SETTINGS_KEY_WAKEWORD, &v) == ESP_OK && v;
 }
 
 void muse_settings_set_wakeword_on(bool on)
@@ -777,9 +1012,9 @@ void muse_settings_set_photo_notes(bool on)
 }
 #endif
 
-/* An owner change: the live server, VM and token Muse talks to go now, so its session with the last owner's VM ends
- * (MUSE_SETTING_HATCH) before a new owner's setup completes. Their records went with the rest (main/owner_data.c);
- * everything else this file holds goes at the restart that follows. */
+/* An owner change: the live server, VM, token and side chats Muse talks to go now, so its session with the last
+ * owner's VM ends (MUSE_SETTING_SERVER) before a new owner's setup completes. Their records went with the rest
+ * (main/owner_data.c); everything else this file holds goes at the restart that follows. */
 void muse_settings_forget_owner(void)
 {
     if (s_lock) {
@@ -787,12 +1022,13 @@ void muse_settings_forget_owner(void)
             strlcpy(s.host, DEFAULT_HOST, sizeof(s.host));
             s.vm[0] = '\0';
             memset(s.token, 0, sizeof(s.token));
+            s.chat_sid[0] = s.side_sid[0] = '\0';   /* the last owner's side chats: turns go to the main chat */
         });
     }
     s.developer = false;
     ESP_LOGI(TAG, "owner change: Muse server, VM, device token and Developer mode back to their defaults");
     if (s_lock) {
-        notify(MUSE_SETTING_HATCH);
+        notify(MUSE_SETTING_SERVER);
         notify(MUSE_SETTING_DEVELOPER);
     }
     token_changed(false);   /* the hand-set token is gone: what's set up is read from the store again */

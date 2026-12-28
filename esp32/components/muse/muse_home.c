@@ -34,7 +34,9 @@
 #include "muse_clock.h"
 #include "muse_icons.h"
 #include "muse_input.h"
+#include "muse_lang.h"
 #include "muse_link.h"
+#include "muse_pixel.h"
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_status_conn.h"
@@ -42,6 +44,7 @@
 #include "muse_touch.h"
 #include "muse_type.h"
 #include "muse_ui.h"
+#include "muse_voice.h"
 #include "muse_vol_show.h"
 #include "muse_wifi.h"
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
@@ -170,9 +173,11 @@ void muse_home_geom(int w, int h, bool round, int corner_px, muse_home_geom_t *g
         if (0.45 * s <= 64 * c && 64 * c <= 0.55 * s) cell = c;
     }
     if (!cell) cell = clampi((int)(0.55 * s / 64), 1, 11);
+    if (64 * cell > MUSE_PIXEL_MAX_PX) cell = MUSE_PIXEL_MAX_PX / 64;   /* the largest the renderer draws */
     g->muse_px = 64 * cell;
     g->hold_d = pr(216.0 / 466.0 * s);
     g->button_d = clampi((int)ceil(92 * k), 44, 1000);
+    g->call_ring_d = g->button_d + 2 * clampi((int)lroundf(4 * (float)k * 466 / 360), 3, 6) + 4;
     g->dot_d = clampi(pr(8 * k), 4, 100);
     g->dot_pitch = clampi(pr(20 * k), 10, 100);
     g->dot_cy = h - pr(31.5 * k);
@@ -211,18 +216,28 @@ static top_state_t s_wifi_state = TOP_OFF, s_bt_state = TOP_OFF;
  * the top row, before Wi-Fi and Bluetooth, for as long as it lasts. */
 static lv_obj_t *s_top_mute;
 static bool s_muted;
+/* Muse's sound playing (sound.play): a speaker, first in the row, while it plays. */
+static lv_obj_t *s_top_sound;
+static bool s_sound;
 static lv_timer_t *s_flash_timer;
 static bool s_flash_on = true;
 
-/* The board's Muse build uses Wi-Fi (the BLE-only builds never show it).
- * Weak: the simulator says per board. */
-__attribute__((weak)) bool muse_home_wifi_build(void)
-{
+/* The board's Muse build uses Wi-Fi (the BLE-only builds never show it). A
+ * program with more than one board in it (the simulator) sets it per board. */
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
-    return false;
+static bool s_wifi_build;
 #else
-    return true;
+static bool s_wifi_build = true;
 #endif
+
+void muse_home_set_wifi_build(bool wifi)
+{
+    s_wifi_build = wifi;
+}
+
+bool muse_home_wifi_build(void)
+{
+    return s_wifi_build;
 }
 
 static void build_battery(lv_obj_t *p, int x, int y)
@@ -272,14 +287,14 @@ static lv_obj_t *top_icon(lv_obj_t *p, muse_icon_t icon)
 static void top_layout(void)
 {
     const muse_home_geom_t *g = &s_g;
-    lv_obj_t *icons[3] = { s_muted ? s_top_mute : NULL, s_wifi_state != TOP_OFF ? s_top_wifi : NULL,
-                           s_bt_state != TOP_OFF ? s_top_bt : NULL };
+    lv_obj_t *icons[4] = { s_sound ? s_top_sound : NULL, s_muted ? s_top_mute : NULL,
+                           s_wifi_state != TOP_OFF ? s_top_wifi : NULL, s_bt_state != TOP_OFF ? s_top_bt : NULL };
     int total = g->batt_w + g->nub_gap + g->nub_w;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (icons[i]) total += lv_image_get_src_width(icons[i]) + g->top_gap;
     }
     int x = (int)lround(s_w / 2.0 - total / 2.0);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (!icons[i]) continue;
         int iw = lv_image_get_src_width(icons[i]), ih = lv_image_get_src_height(icons[i]);
         lv_obj_set_pos(icons[i], x, g->batt_top + (g->batt_h - ih) / 2);
@@ -322,6 +337,9 @@ static void top_layout(void)
 
 static void top_show(void)
 {
+    if (s_top_sound) {
+        lv_obj_set_flag(s_top_sound, LV_OBJ_FLAG_HIDDEN, !s_sound);
+    }
     if (s_top_mute) {
         lv_obj_set_flag(s_top_mute, LV_OBJ_FLAG_HIDDEN, !s_muted);   /* steady, never flashing */
     }
@@ -372,14 +390,19 @@ static void top_tick(void)
                                                                              : TOP_FLASH;
     }
     bool muted = s_top_mute && muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume());
+    bool sound = s_top_sound && !muted && muse_voice_sound_playing();   /* muted says it alone */
     bool relayout = (bt == TOP_OFF) != (s_bt_state == TOP_OFF) || (wifi == TOP_OFF) != (s_wifi_state == TOP_OFF) ||
-                    muted != s_muted;
+                    muted != s_muted || sound != s_sound;
     if (muted != s_muted) {
         ESP_LOGI(TAG, "top row: muted icon %s", muted ? "on" : "off");
+    }
+    if (sound != s_sound) {
+        ESP_LOGI(TAG, "top row: sound icon %s", sound ? "on" : "off");
     }
     s_bt_state = bt;
     s_wifi_state = wifi;
     s_muted = muted;
+    s_sound = sound;
     if (relayout) {
         top_layout();
     }
@@ -404,6 +427,8 @@ static void build_top_row(lv_obj_t *p)
     s_top_bt = top_icon(p, MUSE_ICON_BLUETOOTH);
     s_top_mute = muse_board->audio_init ? top_icon(p, MUSE_ICON_VOLUME_OFF) : NULL;   /* a muted speaker */
     s_muted = false;
+    s_top_sound = muse_board->audio_init ? top_icon(p, MUSE_ICON_VOLUME_UP) : NULL;   /* Muse's sound playing */
+    s_sound = false;
     /* The charging bolt: an 18 px box at 360 px (5 % of S), #C8C8C8. */
     s_bolt = NULL;
     const lv_image_dsc_t *bolt = muse_icon(MUSE_ICON_CHARGING, (int)lround(18.0 * s_g.short_side / 360.0));
@@ -446,15 +471,19 @@ static void tick_battery(void)
 }
 
 /* The battery policy's warnings (muse_battery.c), from the input
- * task: "Low battery" once at 10 %, and a word before the clean shutdown. */
-void muse_ui_notify_low_battery(int pct, muse_battery_level_t level)
+ * task: "Low battery" once at 10 %, and a word before the clean shutdown,
+ * whose caption token it returns (a shutdown called off takes it back). */
+uint32_t muse_ui_notify_low_battery_owned(int pct, muse_battery_level_t level)
 {
     (void)pct;
     if (level == MUSE_BATTERY_LEVEL_WARN10) {
-        muse_state_set_caption("Low battery");
+        /* Once per discharge: an owner's caption, which research activity and
+         * a pending hint never cost the user (muse_state.h). */
+        (void)muse_state_set_caption_owned("Low battery");
     } else if (level == MUSE_BATTERY_LEVEL_CRITICAL) {
-        muse_state_set_caption("Battery empty, turning off");
+        return muse_state_set_caption_owned("Battery empty, turning off");
     }
+    return 0;
 }
 
 /* ---- the screen's hold region ------------------------------ */
@@ -601,6 +630,18 @@ bool muse_home_talk_at(int x, int y)
 bool muse_home_holding(void)
 {
     return s_press.talking;
+}
+
+/* A press on the hold region that isn't a turn yet ends now, as a swipe would end it: LVGL sends the region nothing
+ * more until the lift, and the voice task would take the press, held, for a turn. A turn already going ends at the
+ * lift as before. */
+void muse_home_touch_lost(void)
+{
+    if (s_press.down && !s_press.cancelled && !s_press.talking) {
+        s_press.cancelled = true;
+        muse_input_touch_talk(false);
+        ESP_LOGI(TAG, "hold region: the touch was dropped before the hold, no talk");
+    }
 }
 
 /* ---- Speaker: tap = volume slider, long press = mute --------------- */
@@ -855,6 +896,26 @@ static lv_obj_t *button_disc(lv_obj_t *p, int x, int y, int d, uint32_t color)
 
 static void bench_build(const muse_home_geom_t *g, int lock_top);
 
+/* How wide a line centred across rows y1-y2 can be, up to w, 4 px beside any rim hint's 36 px box on those rows
+ * (muse_ui.c draws them; a turned screen can bring one up to the time's band). */
+static int rim_clear_w(int w, int y1, int y2)
+{
+    const muse_button_hint_t *const hints[] = { &muse_board->talk_hint, &muse_board->speaker_hint,
+                                                &muse_board->power_hint };
+    for (size_t i = 0; muse_board->rim_controls && i < 3; i++) {
+        if (hints[i]->align != LV_ALIGN_CENTER) {
+            continue;
+        }
+        int x1 = (s_w - 36) / 2 + hints[i]->x, top = (s_h - 36) / 2 + hints[i]->y;
+        if (top > y2 || top + 35 < y1) {
+            continue;
+        }
+        int half = x1 >= s_w / 2 ? x1 - 4 - s_w / 2 : s_w / 2 - 1 - 4 - (x1 + 35);
+        w = 2 * half < w ? 2 * half : w;
+    }
+    return w > 0 ? w : 0;
+}
+
 void muse_home_build(lv_obj_t *face, const muse_home_geom_t *g)
 {
     s_g = *g;
@@ -906,10 +967,27 @@ void muse_home_build(lv_obj_t *face, const muse_home_geom_t *g)
     lv_obj_set_style_text_font(s_state, type->small, 0);
     lv_obj_set_style_text_color(s_state, lv_color_hex(COLOR_DIM), 0);
     lv_label_set_text(s_state, "");
-    lv_obj_align(s_state, LV_ALIGN_TOP_MID, 0, g->state_top - muse_type_ink_top(type->small, 'H'));
+    int state_y = g->state_top - muse_type_ink_top(type->small, 'H');
+    lv_obj_align(s_state, LV_ALIGN_TOP_MID, 0, state_y);
+    int state_w = rim_clear_w(s_w, state_y, state_y + lv_font_get_line_height(type->small) - 1);
     int name_top = g->name_top;
-    if (muse_board->rim_controls) {
-        name_top = s_h / 2 + muse_board->talk_hint.y + 18 + 4;   /* the 36 px hint box's bottom, 4 px clear */
+    if (state_w < s_w) {   /* a turned StopWatch's rim hints on its line: it wraps between them */
+        lv_obj_set_width(s_state, state_w);
+        lv_obj_set_style_text_align(s_state, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(s_state, LV_LABEL_LONG_MODE_WRAP);
+        /* ...and the name starts 4 px below its last line, whichever it says (muse_home_tick) */
+        static const char *const SAYS[] = { "Open Muse app", "SDK token needed" };
+        for (size_t i = 0; i < sizeof(SAYS) / sizeof(SAYS[0]); i++) {
+            lv_point_t sz;
+            lv_text_get_size(&sz, SAYS[i], type->small, 0, 0, state_w, LV_TEXT_FLAG_NONE);
+            name_top = state_y + sz.y + 4 > name_top ? state_y + sz.y + 4 : name_top;
+        }
+    }
+    int hint_y = muse_board->talk_hint.y < muse_board->speaker_hint.y ? muse_board->talk_hint.y
+                                                                      : muse_board->speaker_hint.y;
+    if (muse_board->rim_controls && hint_y < 0) {   /* a turned screen can put both hints low */
+        int below = s_h / 2 + hint_y + 18 + 4;   /* the 36 px hint box's bottom, 4 px clear */
+        name_top = below > name_top ? below : name_top;
     }
     s_name = lv_label_create(s_root);
     lv_obj_set_style_text_font(s_name, type->date, 0);
@@ -950,9 +1028,9 @@ void muse_home_build(lv_obj_t *face, const muse_home_geom_t *g)
     if (muse_call_supported()) {
         s_call = button_disc(s_root, g->button_x, g->button_y, g->button_d, COLOR_CALL);
         s_call_icon = muse_icon_create(s_call, MUSE_ICON_CALL, muse_icon_button_glyph(g->button_d), 0xffffff);
-        int rw = clampi((int)lroundf(4 * k * 466 / 360), 3, 6);
+        int rw = (g->call_ring_d - g->button_d - 4) / 2;
         s_call_ring = lv_arc_create(s_root);
-        lv_obj_set_size(s_call_ring, g->button_d + 2 * rw + 4, g->button_d + 2 * rw + 4);
+        lv_obj_set_size(s_call_ring, g->call_ring_d, g->call_ring_d);
         lv_obj_align(s_call_ring, LV_ALIGN_CENTER, g->button_x, g->button_y);
         lv_arc_set_rotation(s_call_ring, 270);
         lv_arc_set_bg_angles(s_call_ring, 0, 360);
@@ -1119,7 +1197,9 @@ static void set_label(lv_obj_t *l, const char *text)
 
 /* The info font, or a step smaller where the text doesn't fit the line's
  * width (between the StopWatch's rim keys, or a round panel's chord: the
- * Balance rule's shrink order), keeping its capitals' top where they were. */
+ * Balance rule's shrink order), keeping its capitals' top where they were.
+ * The panel's type stops short of CJK: text with any takes the CJK label
+ * font. */
 static void fit_label(lv_obj_t *l, const char *text, int caps_top)
 {
     const muse_type_t *type = muse_type(s_g.short_side);
@@ -1134,6 +1214,11 @@ static void fit_label(lv_obj_t *l, const char *text, int caps_top)
             break;
         }
     }
+#if CONFIG_MUSE_CJK_FONT
+    if (muse_text_has_cjk(text)) {
+        f = muse_lang_label_font(text, f);
+    }
+#endif
     if (lv_obj_get_style_text_font(l, 0) != f) {
         lv_obj_set_style_text_font(l, f, 0);
         lv_obj_set_height(l, lv_font_get_line_height(f));
@@ -1171,13 +1256,29 @@ void muse_home_tick(const muse_home_state_t *st)
     }
     set_label(s_time, buf);
 
-    /* The state line: a fresh caption, else the link's state, else the date. */
+    /* The state line: a fresh caption, else the link's state, else the date.
+     * The read stays unconditional, so a reply caption's turn flag is taken
+     * when it is written (the locked home hides a turn's reply whenever it
+     * shows); covered (Settings, the keypad, an app, an image over the face),
+     * the display window and a pending hint's stay start at the first show,
+     * and a repeated write of the same text re-arms the window. */
     uint32_t now = lv_tick_get();
+    static bool s_caption_waiting;
+    static uint32_t s_caption_writes_seen;
+    uint32_t writes = muse_state_caption_writes();
+    bool rewritten = writes != s_caption_writes_seen;
+    s_caption_writes_seen = writes;
     if (muse_state_caption(s_caption, sizeof(s_caption), &s_caption_version)) {
-        s_caption_at = now;
         muse_mode_t m = muse_state_mode(NULL);
         s_caption_turn = m == MUSE_MODE_THINKING || m == MUSE_MODE_SPEAKING;
         muse_text_sentence_case(s_caption);   /* captions in sentence case */
+        s_caption_waiting = true;
+    } else if (rewritten && s_caption[0]) {
+        s_caption_waiting = true;   /* written again, the same text: asked again */
+    }
+    if (st->on_show && s_caption_waiting) {
+        s_caption_at = now;
+        s_caption_waiting = false;
     }
     const char *line;
     uint32_t color = COLOR_DIM;
@@ -1190,6 +1291,9 @@ void muse_home_tick(const muse_home_state_t *st)
     if (s_caption[0] && lv_tick_diff(now, s_caption_at) < CAPTION_SHOW_MS && !(s_locked && s_caption_turn)) {
         line = s_caption;
         color = COLOR_TEXT;
+        if (st->on_show) {
+            muse_state_caption_shown();   /* the state line has it on show: a pending hint's stay runs */
+        }
     } else if (!st->token) {
         line = "";   /* not set up: the name has the date line */
     } else if (st->link) {

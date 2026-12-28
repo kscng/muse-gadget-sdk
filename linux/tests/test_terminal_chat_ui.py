@@ -271,6 +271,20 @@ def test_editor_bounds_utf8_bytes(display):
     assert 'shorten' in display.status_text
 
 
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('木\tX', ['木  X']),
+    ('e\u0301\tX', ['e\u0301   X']),
+    ('a\tX', ['a   X']),
+    ('木\tX\ne\u0301\tY', ['木  X', 'e\u0301   Y']),
+])
+def test_tabs_advance_by_terminal_cells(text, expected):
+    assert list(_wrap(text, 5)) == expected
+
+
+def test_tab_after_a_full_stop_advances_to_the_next_stop():
+    assert list(_wrap('木木\tX\tY', 13)) == ['木木    X   Y']
+
+
 def test_wrap_counts_wide_and_combining_characters():
     assert list(_wrap('a界bé\u0301c\nend', 4)) == ['a界b', 'é\u0301c', 'end']
 
@@ -513,3 +527,11 @@ except asyncio.CancelledError:
             process.wait()
         os.close(master)
         os.close(slave)
+
+
+@pytest.mark.parametrize("selector", ["\ufe00", "\ufe0f", "\U000e0100", "\U000e01ef"])
+def test_variation_selectors_stay_with_their_base_at_a_wrap_boundary(selector):
+    glyph = "木" + selector
+    assert list(_wrap(glyph, 2)) == [glyph]
+    assert list(_wrap(glyph + "字", 2)) == [glyph, "字"]
+    assert list(_wrap("a" + glyph, 2)) == ["a", glyph]

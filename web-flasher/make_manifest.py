@@ -99,7 +99,9 @@ def main():
         data = (build / file).read_bytes()
         dest = f"{hashlib.sha256(data).hexdigest()[:16]}-{Path(file).name}"
         (out / dest).write_bytes(data)
-        parts.append({"path": dest, "offset": int(offset, 16)})
+        # Match the ESP loader's checksum over exactly this region.
+        parts.append({"path": dest, "offset": int(offset, 16), "bytes": len(data),
+                      "flash_md5": hashlib.md5(data, usedforsecurity=False).hexdigest()})
 
     table = (build / args["partition-table"]["file"]).read_bytes()
     manifest = {

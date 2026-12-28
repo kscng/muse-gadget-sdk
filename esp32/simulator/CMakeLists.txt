@@ -177,10 +177,7 @@ else()
     # The firmware's fix for LVGL 9.6's image transform reads, so the
     # simulator renders and its sanitizer tests see what a board does.
     include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/lvgl_transform_fix.cmake")
-    muse_lvgl_transform_fix_file("${lvgl_SOURCE_DIR}/src/draw/sw/lv_draw_sw_transform.c"
-                                 "${CMAKE_BINARY_DIR}/lvgl_transform_fix" MUSE_SIM_LVGL_TRANSFORM_FIXED)
-    muse_lvgl_transform_fix_target(lvgl "${MUSE_SIM_LVGL_TRANSFORM_FIXED}"
-                                   "${lvgl_SOURCE_DIR}/src/draw/sw/lv_draw_sw_transform.c")
+    muse_lvgl_fixes_target(lvgl "${lvgl_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/lvgl_transform_fix")
     # And its fix for LVGL 9.6's draw buffer sizes (cmake/lvgl_draw_buf_fix.cmake).
     include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/lvgl_draw_buf_fix.cmake")
     muse_lvgl_draw_buf_fix_file("${lvgl_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/lvgl_draw_buf_fix"
@@ -339,6 +336,71 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
             -fsanitize=address,undefined -fno-omit-frame-pointer)
     endif()
     add_test(NAME muse_caption_layout COMMAND muse_caption_layout_test)
+    # The ESP-Mosaico's 24 px Korean captions (CONFIG_MUSE_CJK_FONT_24): Noto Sans KR in replies, labels and the
+    # call subtitles' band, with the production pager.
+    set(korean_sources ${caption_sources})
+    list(REMOVE_ITEM korean_sources "${MUSE_COMPONENT_DIR}/muse_subs.c")
+    add_executable(muse_korean_captions_test tests/korean_captions_harness.c tests/korean_subs_probe.c
+        ${korean_sources}
+        "${MUSE_COMPONENT_DIR}/muse_chat_text.c"
+        "${MUSE_COMPONENT_DIR}/fonts/muse_font_cjk_24.c")
+    set_source_files_properties(tests/korean_subs_probe.c PROPERTIES
+        COMPILE_DEFINITIONS "CONFIG_LV_FONT_MONTSERRAT_20=1;CONFIG_LV_FONT_MONTSERRAT_28=1")
+    target_include_directories(muse_korean_captions_test PRIVATE ${caption_includes})
+    target_link_libraries(muse_korean_captions_test PRIVATE ${caption_libraries})
+    target_compile_options(muse_korean_captions_test PRIVATE ${caption_compile_options})
+    target_compile_definitions(muse_korean_captions_test PRIVATE
+        CONFIG_MUSE_CJK_FONT=1 CONFIG_MUSE_CJK_FONT_24=1 MUSE_SIM_CHAT_TEXT=1)
+    if(MUSE_SIM_SANITIZERS)
+        target_link_options(muse_korean_captions_test PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_korean_captions COMMAND muse_korean_captions_test)
+    set_tests_properties(muse_korean_captions PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;MUSE_SIM_BOARD=mosaico" TIMEOUT 60)
+    # The StopWatch's rim hints at each Settings > Display > Rotation row, on the v1.0 home and the classic face.
+    add_executable(muse_rim_hints_test tests/rim_hints_harness.c ${caption_sources})
+    target_include_directories(muse_rim_hints_test PRIVATE ${caption_includes})
+    target_link_libraries(muse_rim_hints_test PRIVATE ${caption_libraries})
+    target_compile_options(muse_rim_hints_test PRIVATE ${caption_compile_options})
+    if(MUSE_SIM_SANITIZERS)
+        target_link_options(muse_rim_hints_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    foreach(rotation 0 1 2 3)
+        foreach(face home classic)
+            add_test(NAME muse_rim_hints_${rotation}_${face} COMMAND muse_rim_hints_test ${rotation} ${face})
+            set_tests_properties(muse_rim_hints_${rotation}_${face} PROPERTIES
+                ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1"
+                TIMEOUT 30)
+        endforeach()
+    endforeach()
+    # The S3 1.75C's Display > Orientation (CONFIG_MUSE_SCREEN_ROTATION) at every turn: the Wi-Fi image's face
+    # (its button hints, the speaker, read pages, the heard band) and what holds a turn back, there and on the home.
+    foreach(face classic home)
+        add_executable(muse_orientation_${face}_test tests/orientation_harness.c ${caption_sources})
+        target_include_directories(muse_orientation_${face}_test PRIVATE ${caption_includes})
+        target_link_libraries(muse_orientation_${face}_test PRIVATE ${caption_libraries})
+        target_compile_options(muse_orientation_${face}_test PRIVATE ${caption_compile_options})
+        target_compile_definitions(muse_orientation_${face}_test PRIVATE
+            CONFIG_MUSE_MOTION_GESTURES=1 CONFIG_MUSE_SCREEN_ROTATION=1)
+        if(face STREQUAL "classic")
+            target_compile_definitions(muse_orientation_${face}_test PRIVATE TEST_CLASSIC_FACE=1)
+        else()
+            target_include_directories(muse_orientation_${face}_test BEFORE PRIVATE tests/confirm_fakes)
+        endif()
+        if(MUSE_SIM_SANITIZERS)
+            target_link_options(muse_orientation_${face}_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        endif()
+        add_test(NAME muse_orientation_${face} COMMAND muse_orientation_${face}_test)
+        set(orientation_tests muse_orientation_${face})
+        if(face STREQUAL "classic")
+            add_test(NAME muse_orientation_classic_s3_18 COMMAND muse_orientation_classic_test s3-18)
+            list(APPEND orientation_tests muse_orientation_classic_s3_18)
+        endif()
+        set_tests_properties(${orientation_tests} PROPERTIES
+            ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1"
+            TIMEOUT 60)
+    endforeach()
     add_executable(muse_theme_ui_test tests/theme_ui_harness.c ${caption_sources}
         "${MUSE_COMPONENT_DIR}/muse_theme.c" "${MUSE_COMPONENT_DIR}/muse_theme_policy.c" "${MUSE_COMPONENT_DIR}/muse_theme_lvgl.c")
     target_include_directories(muse_theme_ui_test PRIVATE ${caption_includes})
@@ -349,8 +411,11 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
         target_link_options(muse_theme_ui_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     endif()
     add_test(NAME muse_theme_ui COMMAND muse_theme_ui_test)
+    add_test(NAME muse_theme_ui_oled COMMAND muse_theme_ui_test)
     set_tests_properties(muse_theme_ui PROPERTIES
-        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
+        ENVIRONMENT "MUSE_SIM_BOARD=watcher;SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
+    set_tests_properties(muse_theme_ui_oled PROPERTIES
+        ENVIRONMENT "MUSE_SIM_BOARD=w175;SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
     # Muse's status in the state label, with the accented font beside the UI font.
     add_executable(muse_status_label_test tests/status_label_harness.c ${caption_sources}
         "${MUSE_COMPONENT_DIR}/fonts/muse_font_latin_16.c")
@@ -366,6 +431,19 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
     add_test(NAME muse_status_label_320x240 COMMAND muse_status_label_test 320 240 0)
     set_tests_properties(muse_status_label muse_status_label_round_240 muse_status_label_320x240 PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
+    # A live call's captions: the page its reply comes in for the screen, and the caption under Muse after a reply.
+    add_executable(muse_call_captions_test tests/call_caption_harness.c ${caption_sources})
+    target_include_directories(muse_call_captions_test PRIVATE ${caption_includes})
+    target_link_libraries(muse_call_captions_test PRIVATE ${caption_libraries})
+    target_compile_options(muse_call_captions_test PRIVATE ${caption_compile_options})
+    target_compile_definitions(muse_call_captions_test PRIVATE CONFIG_MUSE_REALTIME_VOICE=1)
+    if(MUSE_SIM_SANITIZERS)
+        target_link_options(muse_call_captions_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_call_captions COMMAND muse_call_captions_test)
+    add_test(NAME muse_call_captions_320x240 COMMAND muse_call_captions_test 320 240 0)
+    set_tests_properties(muse_call_captions muse_call_captions_320x240 PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
     add_executable(muse_avatar_ui_test tests/avatar_ui_harness.c ${caption_sources}
         "${MUSE_COMPONENT_DIR}/muse_avatar_render.c")
     target_include_directories(muse_avatar_ui_test PRIVATE ${caption_includes})
@@ -378,6 +456,31 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
     add_test(NAME muse_avatar_ui COMMAND muse_avatar_ui_test)
     set_tests_properties(muse_avatar_ui PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
+    add_executable(muse_avatar_canvas_test tests/avatar_canvas_harness.c ${caption_sources})
+    target_include_directories(muse_avatar_canvas_test PRIVATE ${caption_includes})
+    target_link_libraries(muse_avatar_canvas_test PRIVATE ${caption_libraries})
+    target_compile_options(muse_avatar_canvas_test PRIVATE ${caption_compile_options})
+    if(MUSE_SIM_SANITIZERS)
+        target_link_options(muse_avatar_canvas_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_avatar_canvas COMMAND muse_avatar_canvas_test)
+    add_test(NAME muse_avatar_canvas_face COMMAND muse_avatar_canvas_test face)
+    set_tests_properties(muse_avatar_canvas muse_avatar_canvas_face PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
+    # The AI Passport's still Muse: the UI and the default avatar built for it (tests/still_avatar_pixel.c).
+    set(still_sources ${caption_sources})
+    list(REMOVE_ITEM still_sources "${MUSE_SIM_AVATAR_SOURCE}")
+    add_executable(muse_still_avatar_test tests/still_avatar_harness.c tests/still_avatar_pixel.c ${still_sources})
+    target_include_directories(muse_still_avatar_test PRIVATE ${caption_includes})
+    target_link_libraries(muse_still_avatar_test PRIVATE ${caption_libraries})
+    target_compile_options(muse_still_avatar_test PRIVATE ${caption_compile_options})
+    if(MUSE_SIM_SANITIZERS)
+        target_link_options(muse_still_avatar_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_still_avatar COMMAND muse_still_avatar_test)
+    add_test(NAME muse_still_avatar_retry COMMAND muse_still_avatar_test retry)
+    set_tests_properties(muse_still_avatar muse_still_avatar_retry PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
     add_executable(muse_avatar_motion_ui_test tests/avatar_motion_ui_harness.c ${caption_sources}
         "${MUSE_COMPONENT_DIR}/muse_avatar_render.c")
     target_include_directories(muse_avatar_motion_ui_test PRIVATE ${caption_includes})
@@ -389,6 +492,20 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
     endif()
     add_test(NAME muse_avatar_motion_ui COMMAND muse_avatar_motion_ui_test)
     set_tests_properties(muse_avatar_motion_ui PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
+
+    add_executable(muse_avatar_ring_ui_test tests/avatar_motion_ui_harness.c ${caption_sources}
+        "${MUSE_COMPONENT_DIR}/muse_avatar_render.c")
+    target_include_directories(muse_avatar_ring_ui_test PRIVATE ${caption_includes})
+    target_link_libraries(muse_avatar_ring_ui_test PRIVATE ${caption_libraries})
+    target_compile_options(muse_avatar_ring_ui_test PRIVATE ${caption_compile_options})
+    target_compile_definitions(muse_avatar_ring_ui_test PRIVATE CONFIG_MUSE_AVATAR_SYNC=1 CONFIG_MUSE_AVATAR_ANIMATIONS=1
+        TEST_S3_18_RING=1 CONFIG_MUSE_BOARD_WAVESHARE_S3_18=1 CONFIG_MUSE_AVATAR_WHITE_MATTE=1)
+    if(MUSE_SIM_SANITIZERS)
+        target_link_options(muse_avatar_ring_ui_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_avatar_ring_ui COMMAND muse_avatar_ring_ui_test)
+    set_tests_properties(muse_avatar_ring_ui PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
 
     add_executable(muse_volume_swipe_test tests/volume_swipe_harness.c ${caption_sources})
@@ -421,6 +538,24 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
     add_test(NAME muse_confirm_disc_round_412 COMMAND muse_confirm_disc_test 412 412 1)
     set_tests_properties(muse_confirm_disc muse_confirm_disc_round_466 muse_confirm_disc_round_412 PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 30)
+    # The same UI built as for a board without Live calls, whose frames check the cards without the call's tick.
+    add_executable(muse_confirm_disc_no_call_test tests/confirm_disc_harness.c ${caption_sources})
+    target_compile_definitions(muse_confirm_disc_no_call_test PRIVATE CONFIRM_NO_LIVE_CALL=1)
+    target_include_directories(muse_confirm_disc_no_call_test BEFORE PRIVATE tests/confirm_fakes)
+    target_include_directories(muse_confirm_disc_no_call_test PRIVATE ${caption_includes})
+    target_link_libraries(muse_confirm_disc_no_call_test PRIVATE ${caption_libraries})
+    target_compile_options(muse_confirm_disc_no_call_test PRIVATE ${caption_compile_options})
+    if(MUSE_SIM_SANITIZERS)
+        target_link_options(muse_confirm_disc_no_call_test PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_confirm_disc_keypad COMMAND muse_confirm_disc_test keypad)
+    add_test(NAME muse_confirm_disc_stuck COMMAND muse_confirm_disc_test stuck)
+    add_test(NAME muse_confirm_disc_hold COMMAND muse_confirm_disc_test hold)
+    add_test(NAME muse_confirm_disc_keypad_no_call COMMAND muse_confirm_disc_no_call_test keypad)
+    set_tests_properties(muse_confirm_disc_keypad muse_confirm_disc_keypad_no_call muse_confirm_disc_stuck
+        muse_confirm_disc_hold PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 30)
 
     add_executable(muse_options_ui_test tests/options_ui_harness.c ${caption_sources})
     target_include_directories(muse_options_ui_test PRIVATE ${caption_includes})
@@ -433,6 +568,17 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
     add_test(NAME muse_options_round_466 COMMAND muse_options_ui_test 466 466 1)
     add_test(NAME muse_options_rectangle COMMAND muse_options_ui_test 320 480 0)
     set_tests_properties(muse_options_ui muse_options_round_466 muse_options_rectangle PROPERTIES
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
+    # Settings > Display > Sleep now in a Wi-Fi call or a capture: the screen stays lit (muse_state's sleep veto).
+    add_executable(muse_sleep_now_test tests/sleep_now_harness.c ${caption_sources})
+    target_include_directories(muse_sleep_now_test PRIVATE ${caption_includes})
+    target_link_libraries(muse_sleep_now_test PRIVATE ${caption_libraries})
+    target_compile_options(muse_sleep_now_test PRIVATE ${caption_compile_options})
+    if(MUSE_SIM_SANITIZERS)
+        target_link_options(muse_sleep_now_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_sleep_now COMMAND muse_sleep_now_test)
+    set_tests_properties(muse_sleep_now PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1" TIMEOUT 30)
     set_tests_properties(muse_caption_layout PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 30)
@@ -449,6 +595,53 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
     add_test(NAME muse_latest_reply COMMAND muse_latest_reply_test)
     set_tests_properties(muse_latest_reply PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 30)
+    # CJK beside the screen language's letters on reply pages and the home's state line: a Brazilian Portuguese
+    # build with Unifont's CJK, Vietnamese ones with Noto Sans SC's and TC's, and a Portuguese ESP-Mosaico one with its 24 px Korean
+    # (CONFIG_MUSE_CJK_FONT_24). The CJK fonts are data: built once each.
+    add_library(muse_sim_cjk_unifont OBJECT "${MUSE_COMPONENT_DIR}/fonts/muse_font_cjk_16.c")
+    add_library(muse_sim_cjk_noto OBJECT "${MUSE_COMPONENT_DIR}/fonts/muse_font_cjk_noto_16.c")
+    add_library(muse_sim_cjk_noto_tc OBJECT "${MUSE_COMPONENT_DIR}/fonts/muse_font_cjk_noto_tc_16.c")
+    add_library(muse_sim_cjk_24 OBJECT "${MUSE_COMPONENT_DIR}/fonts/muse_font_cjk_24.c")
+    foreach(cjk_font muse_sim_cjk_unifont muse_sim_cjk_noto muse_sim_cjk_noto_tc muse_sim_cjk_24)
+        target_link_libraries(${cjk_font} PRIVATE ${MUSE_SIM_LVGL_TARGET})
+    endforeach()
+    foreach(lang pt vi vi_tc pt24)
+        set(lang_board "")
+        if(lang STREQUAL "pt")
+            set(lang_fonts pt_14 pt_16 pt_20 pt_28)
+            set(lang_defs CONFIG_MUSE_UI_LANG_PT_BR=1)
+            set(cjk_font muse_sim_cjk_unifont)
+        elseif(lang STREQUAL "pt24")
+            set(lang_fonts pt_14 pt_16 pt_20 pt_28)
+            set(lang_defs CONFIG_MUSE_UI_LANG_PT_BR=1 CONFIG_MUSE_CJK_FONT_24=1)
+            set(cjk_font muse_sim_cjk_24)
+            set(lang_board ";MUSE_SIM_BOARD=mosaico")
+        elseif(lang STREQUAL "vi_tc")
+            set(lang_fonts vi_14 vi_20 vi_28)
+            set(lang_defs CONFIG_MUSE_UI_LANG_VI=1 CONFIG_MUSE_CJK_FONT_NOTO_TC=1)
+            set(cjk_font muse_sim_cjk_noto_tc)
+        else()
+            set(lang_fonts vi_14 vi_20 vi_28)
+            set(lang_defs CONFIG_MUSE_UI_LANG_VI=1 CONFIG_MUSE_CJK_FONT_NOTO=1)
+            set(cjk_font muse_sim_cjk_noto)
+        endif()
+        list(TRANSFORM lang_fonts PREPEND "${MUSE_COMPONENT_DIR}/fonts/muse_font_")
+        list(TRANSFORM lang_fonts APPEND ".c")
+        add_executable(muse_cjk_lang_${lang}_test tests/cjk_lang_harness.c ${caption_sources} ${lang_fonts}
+            "${MUSE_COMPONENT_DIR}/fonts/muse_font_latin_16.c" $<TARGET_OBJECTS:${cjk_font}>)
+        target_include_directories(muse_cjk_lang_${lang}_test PRIVATE ${caption_includes})
+        target_link_libraries(muse_cjk_lang_${lang}_test PRIVATE ${caption_libraries})
+        target_compile_options(muse_cjk_lang_${lang}_test PRIVATE ${caption_compile_options})
+        target_compile_definitions(muse_cjk_lang_${lang}_test PRIVATE
+            CONFIG_MUSE_CJK_FONT=1 CONFIG_MUSE_LATIN_FONT=1 ${lang_defs})
+        if(MUSE_SIM_SANITIZERS)
+            target_link_options(muse_cjk_lang_${lang}_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        endif()
+        add_test(NAME muse_cjk_lang_${lang} COMMAND muse_cjk_lang_${lang}_test)
+        set_tests_properties(muse_cjk_lang_${lang} PROPERTIES
+            ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1${lang_board}"
+            TIMEOUT 30)
+    endforeach()
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
     add_executable(muse_ring_clip_test tests/muse_ring_clip_harness.c)
     target_include_directories(muse_ring_clip_test PRIVATE "${MUSE_COMPONENT_DIR}")
@@ -579,6 +772,7 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
     if(MUSE_SIM_SETTINGS_TEXT_HARNESS)
     set(muse_settings_includes
         "${MUSE_COMPONENT_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"   # mbedtls/platform_util.h: the simulator's stand-in
         "${MUSE_COMPONENT_DIR}/../muse_gadget_ble/include"
         "${MUSE_COMPONENT_DIR}/../muse_gadget_ble/haptics"
         "${MUSE_COMPONENT_DIR}/../../../protocols"
@@ -659,6 +853,8 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
                  COMMAND muse_settings_text_test 172 320 0 1.47 ${scenario})
     endforeach()
     add_test(NAME muse_settings_round_466 COMMAND muse_settings_text_test 466 466 1 1.75 geometry)
+    add_test(NAME muse_settings_round_466_rotation COMMAND muse_settings_text_test 466 466 1 1.75 rotation)
+    add_test(NAME muse_settings_round_466_slider_lost COMMAND muse_settings_text_test 466 466 1 1.75 slider-lost)
     add_test(NAME muse_settings_round_412 COMMAND muse_settings_text_test 412 412 1 1.45 geometry)
     add_test(NAME muse_settings_round_240 COMMAND muse_settings_text_test 240 240 1 1.28 geometry)
     add_test(NAME muse_settings_flat_keyboard COMMAND muse_settings_text_test 320 240 0 2.0 geometry)

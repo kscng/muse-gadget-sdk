@@ -29,14 +29,14 @@
             __LINE__, #c, events, fail_at, cut_at); exit(1); } } while (0)
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 typedef struct { char key[32], value[256]; } entry_t;
-static entry_t disk[32];
+static entry_t disk[64];
 static char pending_key[32], pending_value[256];
 static bool pending_erase, namespace_exists, write_through, full_scope;
 static int events, fail_at, commits, cut_at, wifi_started, identity_started;
 static bool recover_on_delay;
 static int boot_delays;
 static int failures_checked, cuts_checked;
-static char event_ops[512];
+static char event_ops[2048];
 static void (*before_open)(void);
 static jmp_buf cut, stalled;
 static const char *const credentials[] = {
@@ -44,7 +44,7 @@ static const char *const credentials[] = {
     "auth_token", "vm_url", "setup_vm", "username", "pair_sdk_hint", "node_id", "setup_complete",
     // A gadget's: its token proof key and the pair's expiry, and copies a
     // re-provisioning journal left without its marker (the binding's too).
-    "mg_proof_k", "tok_exp", "rp_at", "rp_svm", "rp_dk", "rp_bvk",
+    "mg_proof_k", "tok_exp", "rp_at", "rp_svm", "rp_dk", "rp_bvk", "pixel_pair_id",
     // A gadget's token-only setup's mark that it skipped Wi-Fi: the setup's, so it goes in both scopes.
     "setup_wifi",
 };
@@ -200,6 +200,8 @@ static void vTaskDelay(int ms) {
 static void wifi_known_init(void) { ++wifi_started; }
 static void identity_init(void) { ++identity_started; }
 static void muse_boot_mark(const char *what) { (void)what; }   // boot timing marks only
+static void link_events_restore(void) {}   // reads the saved connectivity history only (test_link_events.py)
+static bool link_events_make_room(void) { return false; }   // gives a setting the history's room (test_link_events.py)
 // The owner data wipe (test_owner_data.py runs it): resumed before networking.
 static void owner_data_resume(void) { CHECK(!wifi_started && !identity_started); }
 /* The Wi-Fi driver's and Muse's copies: not modelled here (test_link_token_refusal.py checks boot forgets them). */
@@ -321,7 +323,7 @@ static void failure_matrix(bool full, bool immediate, bool resume) {
     if (resume) put("owner_reset", full ? "forget_wifi" : "keep_wifi");
     CHECK(resume ? config_resume_owner_reset() : reset_owner());
     int total = events;
-    char ops[512];
+    char ops[2048];
     memcpy(ops, event_ops, sizeof(ops));
     for (int n = 1; n <= total; ++n) {
         fixture(full, immediate);
@@ -354,7 +356,7 @@ static void live_boot_retry(void) {
         put("owner_reset", full ? "forget_wifi" : "keep_wifi");
         CHECK(config_resume_owner_reset());
         int total = events;
-        char ops[512];
+        char ops[2048];
         memcpy(ops, event_ops, sizeof(ops));
         // Recover from every boot operation failure in the SAME app_run loop,
         // not only by reconstructing another boot. Consumers stay stopped at
@@ -552,7 +554,7 @@ static void full_nvs_fixture(bool full, bool immediate, int kind) {
         put("rec", "the last owner's face");   // the avatar face's record (CONFIG_STORE_FACE_NS)
     }
     if (kind == BARE) {
-        static const char *const spare[] = {"username", "pair_sdk_hint", "refresh_token"};
+        static const char *const spare[] = {"username", "pair_sdk_hint", "refresh_token", "pixel_pair_id"};
         for (size_t i = 0; i < COUNT(spare); ++i) if ((e = lookup(spare[i]))) memset(e, 0, sizeof(*e));
     }
     capacity = used();

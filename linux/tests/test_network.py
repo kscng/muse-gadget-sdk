@@ -105,10 +105,24 @@ def test_wpa_unescape():
         assert network._wpa_unescape(printed) == ssid
 
 
+def test_nmcli_is_asked_only_for_fields_it_never_translates(monkeypatch):
+    """In a Chinese session nmcli prints ACTIVE as 是 or 否, never yes or no."""
+    columns = {"ACTIVE": ("否", "是"), "IN-USE": (" ", "*"), "SSID": ("Other", "Example Net")}
+
+    def run(argv, **kwargs):
+        fields = argv[argv.index("-f") + 1].split(",")
+        rows = [":".join(columns[field][row] for field in fields) for row in (0, 1)]
+        return subprocess.CompletedProcess(argv, 0, stdout="\n".join(rows) + "\n", stderr="")
+
+    monkeypatch.setattr(network.shutil, "which", lambda name: "/usr/bin/nmcli")
+    monkeypatch.setattr(network.subprocess, "run", run)
+    assert network._ssid_from_nmcli() == "Example Net"
+
+
 def test_nmcli_unescapes_colons_and_backslashes(monkeypatch):
     monkeypatch.setattr(network.shutil, "which", lambda name: "/usr/bin/nmcli")
     monkeypatch.setattr(
-        network.subprocess, "run", _fake_run("no:Other\nyes:My\\:Net\\\\5G\n")
+        network.subprocess, "run", _fake_run(" :Other\n*:My\\:Net\\\\5G\n")
     )
     assert network._ssid_from_nmcli() == "My:Net\\5G"
 

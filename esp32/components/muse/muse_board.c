@@ -15,6 +15,9 @@
  */
 
 #include "muse_board.h"
+#include "muse_press_order.h"
+
+#include <stdatomic.h>
 
 #include "esp_check.h"
 #include "esp_sleep.h"
@@ -40,7 +43,8 @@ static void on_button_line(void *arg)
     portYIELD_FROM_ISR(woken);
 }
 
-static esp_err_t button_init(muse_gpio_button_t *b, gpio_num_t gpio, bool active_high)
+/* The pin, its pull and its interrupt; released. */
+static esp_err_t line_init(muse_gpio_button_t *b, gpio_num_t gpio, bool active_high)
 {
     *b = (muse_gpio_button_t){ .gpio = gpio, .active_high = active_high };
     /* Input-only pads (the classic ESP32's 34-39) have no pull-up; their
@@ -56,6 +60,24 @@ static esp_err_t button_init(muse_gpio_button_t *b, gpio_num_t gpio, bool active
     ESP_RETURN_ON_ERROR(muse_gpio_isr_service(), TAG, "gpio isr");
     ESP_RETURN_ON_ERROR(gpio_isr_handler_add(gpio, on_button_line, (void *)(intptr_t)gpio), TAG, "gpio %d isr", gpio);
     return gpio_intr_disable(gpio);
+}
+
+static esp_err_t button_init(muse_gpio_button_t *b, gpio_num_t gpio, bool active_high)
+{
+    esp_err_t err = line_init(b, gpio, active_high);
+    if (err != ESP_OK) {
+        return err;
+    }
+    /* The real level, not assumed released: a key held at power-on must not
+     * read as a press at the first poll. Its release is no event either
+     * (held_at_init), so no gesture sees an orphan release. The only read of
+     * it: boards leave pressed to the debouncer. */
+    b->pressed = gpio_get_level(gpio) == active_high;
+    b->held_at_init = b->pressed;
+    if (b->pressed) {
+        ESP_LOGW(TAG, "button GPIO%d present at boot: ignored until release", gpio);
+    }
+    return ESP_OK;
 }
 
 void muse_board_pin_hold(gpio_num_t pin, int level)
@@ -105,6 +127,42 @@ esp_err_t muse_gpio_button_init_high(muse_gpio_button_t *b, gpio_num_t gpio)
     return button_init(b, gpio, true);
 }
 
+esp_err_t muse_gpio_irq_line_init(muse_gpio_button_t *b, gpio_num_t gpio)
+{
+    /* Never polled, so nothing would follow a low level read now back up:
+     * idle, whatever an interrupt not yet cleared holds it at. */
+    return line_init(b, gpio, false);
+}
+
+static atomic_uint s_display_faults;
+
+void muse_display_fault(void)
+{
+    atomic_fetch_add(&s_display_faults, 1);
+}
+
+uint32_t muse_display_faults(void)
+{
+    return atomic_load(&s_display_faults);
+}
+
+static uint32_t (*s_display_scans)(void);
+
+void muse_display_set_scans(uint32_t (*scans)(void))
+{
+    s_display_scans = scans;
+}
+
+bool muse_display_scans(uint32_t *scans)
+{
+    uint32_t (*fn)(void) = s_display_scans;
+    if (!fn) {
+        return false;
+    }
+    *scans = fn();
+    return true;
+}
+
 static bool raw_pressed(const muse_gpio_button_t *b)
 {
     return gpio_get_level(b->gpio) == b->active_high;
@@ -112,18 +170,36 @@ static bool raw_pressed(const muse_gpio_button_t *b)
 
 unsigned muse_gpio_button_poll(muse_gpio_button_t *b)
 {
+    /* Read before the sample. A press starts at its debounced edge and reports the last sample that read the key up
+     * with its debounced state up: a sample down that the debounced state hasn't followed yet (a press under way, or
+     * one held through a gap in the polls) is no up evidence, nor is a sample up it hasn't followed (a release under
+     * way): the key counts as seen up under a showing only once its debouncer resolves up. A bounce up mid-press is no
+     * release. */
+    uint32_t seq = muse_link_prompt_seq();
     bool raw = raw_pressed(b);
+    unsigned ev = 0;
     if (raw == b->pressed) {
         b->stable = 0;
-        return 0;
+    } else if (++b->stable >= DEBOUNCE_SAMPLES || (raw && muse_state_asleep())) {
+        /* Asleep, a press is what woke the input task: it counts on its first sample. */
+        b->stable = 0;
+        b->pressed = raw;
+        /* Any edge ends the boot's hold. The release of the key held at
+         * init is no event (it never pressed, so no gesture reads an orphan
+         * release); a press, and every edge after it, is. */
+        bool boot_hold = b->held_at_init;
+        b->held_at_init = false;
+        if (raw) {
+            muse_input_press_seen_up(b->up_seq);
+            ev = MUSE_BTN_TALK_PRESS;
+        } else if (!boot_hold) {
+            ev = MUSE_BTN_TALK_RELEASE;
+        }
     }
-    /* Asleep, a press is what woke the input task: it counts on its first sample. */
-    if (++b->stable < DEBOUNCE_SAMPLES && !(raw && muse_state_asleep())) {
-        return 0;
+    if (!b->pressed && !raw) {
+        b->up_seq = seq;
     }
-    b->stable = 0;
-    b->pressed = raw;
-    return raw ? MUSE_BTN_TALK_PRESS : MUSE_BTN_TALK_RELEASE;
+    return ev;
 }
 
 void muse_gpio_buttons_wait(muse_gpio_button_t *const *b, int n, int timeout_ms)

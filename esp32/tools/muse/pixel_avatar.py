@@ -19,8 +19,9 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
-from avatar_pixel import compile_image, validate_pack  # noqa: E402
-from avatar_pixel.compiler import AvatarError  # noqa: E402
+from avatar_pixel import compile_actions, compile_image, validate_pack  # noqa: E402
+from avatar_pixel.compiler import ANIMATION_PROFILES, AvatarError  # noqa: E402
+from avatar_pixel.__main__ import _read_action_inputs  # noqa: E402
 import chat  # noqa: E402
 
 
@@ -46,6 +47,30 @@ def generation(board):
         raise ValueError('Invalid USB generation digest')
     bytes.fromhex(key)
     return key
+
+
+def local_pairing_key(board):
+    board.write_line('pixel.local.assets')
+    data = json.loads(receive(board, '@pixel_local_assets '))
+    key = data.get('pairing_key')
+    if type(key) is not str or len(key) != 64 or any(c not in '0123456789abcdefABCDEF' for c in key):
+        raise ValueError('Invalid USB pairing key')
+    return key.lower()
+
+
+def bind_pack(pack, key):
+    """Bind an already validated v1/v2 pack to this pairing without recompiling it."""
+    if type(key) is not str or len(key) != 64 or any(c not in '0123456789abcdefABCDEF' for c in key):
+        raise ValueError('Invalid USB pairing key')
+    binding = bytes.fromhex(key)
+    candidate = bytearray(pack)
+    if len(candidate) < 64:
+        raise ValueError('Invalid pixel pack')
+    candidate[24:56] = binding
+    struct.pack_into('<I', candidate, 60, zlib.crc32(candidate[:60]))
+    rebound = bytes(candidate)
+    validate_pack(rebound)
+    return rebound
 
 
 def read_image(board):
@@ -144,22 +169,59 @@ def compile_current(port, output, preview, profile, colors, dither, remove_white
     print(json.dumps({key: result.manifest[key] for key in ('width', 'height', 'palette_count', 'total_size')}, sort_keys=True))
 
 
-def install(port, path, enable=True):
-    with open(path, 'rb') as source:
-        pack = source.read(65537)
+def compile_action_sources(port, output, preview, action_specs, profile, colors, dither,
+                           frame_ms, once, loop, remove_white_background=False):
+    action_inputs = _read_action_inputs(action_specs)
+    with chat.Board(port) as board:
+        status = board.status(timeout=5)
+        if not status or not status.get('device', {}).get('link', {}).get('paired'):
+            raise RuntimeError('The paired gadget must answer before reading its avatar generation')
+        key = generation(board)
+    result = compile_actions(
+        action_inputs,
+        profile=profile,
+        colors=colors,
+        dither=dither,
+        source_key=key,
+        frame_ms=frame_ms,
+        once=once,
+        loop=loop,
+        remove_white_background=remove_white_background,
+    )
+    private_new(output, result.pack)
+    if preview:
+        private_new(preview, result.preview_png)
+    print(json.dumps({
+        'format': result.manifest['format'],
+        'total_size': result.manifest['total_size'],
+        'source_key': result.manifest['source_key'],
+        'actions': result.manifest['actions'],
+    }, sort_keys=True))
+
+
+def install(port, path, enable=True, source='avatar'):
+    with open(path, 'rb') as pack_file:
+        pack = pack_file.read(65537)
     meta = validate_pack(pack)
     with chat.Board(port) as board:
         status = board.status(timeout=5)
         if not status or not status.get('device', {}).get('link', {}).get('paired'):
             raise RuntimeError('The paired gadget must answer before installation')
-        if generation(board) != meta['source_key']:
-            raise ValueError('Avatar generation changed: compile the current avatar first')
+        if source == 'local':
+            key = local_pairing_key(board)
+            pack = bind_pack(pack, key)
+            meta = validate_pack(pack)
+        else:
+            key = generation(board)
+            if key != meta['source_key']:
+                raise ValueError('Avatar generation changed: compile the current avatar first')
         def command(line, prefix='@pixel_install ', timeout=10):
             board.write_line(line)
             if receive(board, prefix, timeout) != 'ok':
                 raise RuntimeError('Device rejected the pixel pack or storage is unavailable')
         try:
-            command('pixel.begin=%d,%s' % (len(pack), meta['source_key']))
+            prefix = 'pixel.local.begin=' if source == 'local' else 'pixel.begin='
+            command('%s%d,%s' % (prefix, len(pack), meta['source_key']))
             for offset in range(0, len(pack), 600):
                 command('pixel.chunk=%d:%s' % (offset, base64.b64encode(pack[offset:offset + 600]).decode('ascii')))
             command('pixel.commit', timeout=30)
@@ -169,6 +231,8 @@ def install(port, path, enable=True):
             except Exception:
                 pass
             raise
+        if source == 'local':
+            command('pixel.source=local', prefix='@pixel_source ')
         if enable:
             command('pixel.on', prefix='@pixel_setting ')
         board.write_line('pixel')
@@ -177,7 +241,7 @@ def install(port, path, enable=True):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest='action', required=True)
+    commands = parser.add_subparsers(dest='command', required=True)
     comp = commands.add_parser('compile-current')
     comp.add_argument('--port', required=True)
     comp.add_argument('--output', required=True)
@@ -186,17 +250,35 @@ def main():
     comp.add_argument('--colors', type=int, default=24)
     comp.add_argument('--dither', action='store_true')
     comp.add_argument('--remove-white-background', action='store_true')
+    anim = commands.add_parser('compile-actions', help='compile GIF, APNG, WebP, or ordered image clips for the current avatar')
+    anim.add_argument('--port', required=True)
+    anim.add_argument('--action', dest='action_specs', action='append', required=True, metavar='NAME=PATH')
+    anim.add_argument('--output', required=True)
+    anim.add_argument('--preview')
+    anim.add_argument('--profile', type=int, choices=ANIMATION_PROFILES, default=48)
+    anim.add_argument('--colors', type=int, default=24)
+    anim.add_argument('--dither', action='store_true')
+    anim.add_argument('--frame-ms', type=int, default=100)
+    anim.add_argument('--once', action='append', default=[])
+    anim.add_argument('--loop', action='append', default=[])
+    anim.add_argument('--remove-white-background', action='store_true')
     inst = commands.add_parser('install')
     inst.add_argument('--port', required=True)
+    inst.add_argument('--source', choices=('avatar', 'local'), default='avatar',
+                      help='bind to the current avatar image or this pairing')
     inst.add_argument('--no-enable', action='store_true', help='Install without changing the selected avatar style')
     inst.add_argument('pack')
     args = parser.parse_args()
     try:
-        if args.action == 'compile-current':
+        if args.command == 'compile-current':
             compile_current(args.port, args.output, args.preview, args.profile, args.colors, args.dither,
                             args.remove_white_background)
+        elif args.command == 'compile-actions':
+            compile_action_sources(args.port, args.output, args.preview, args.action_specs,
+                                   args.profile, args.colors, args.dither, args.frame_ms,
+                                   args.once, args.loop, args.remove_white_background)
         else:
-            install(args.port, args.pack, enable=not args.no_enable)
+            install(args.port, args.pack, enable=not args.no_enable, source=args.source)
     except (AvatarError, RuntimeError, ValueError, OSError, TimeoutError, chat.BoardError) as error:
         # No credential or private image content is part of these fixed failures.
         print(str(error), file=sys.stderr)

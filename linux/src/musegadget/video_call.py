@@ -37,6 +37,7 @@ import time
 import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from numbers import Integral
 
 from musegadget.noise import Header
 from musegadget.rtc.join import ENDPOINT_TYPES, build_join, parse_join_response
@@ -44,7 +45,8 @@ from musegadget.rtc.media import MediaSession
 from musegadget.rtc.opus import ensure_available as ensure_opus
 from musegadget.voice_audio import Pcm48To24, _upsample24_to_48
 from musegadget.voice_call import (CATCH_UP_RATE, FRAME_BYTES, MAX_PLAYBACK_BYTES, READY_TIMEOUT_S,
-                                   SAMPLE_RATE, SETTLE_SECONDS, pcm_rms, positive_seconds)
+                                   SAMPLE_RATE, SETTLE_SECONDS, input_latency, output_latency,
+                                   pcm_rms, positive_seconds)
 
 log = logging.getLogger(__name__)
 FRAME_48K_BYTES = 1920  # 20 ms of mono 48 kHz PCM16
@@ -219,8 +221,11 @@ class VideoCall:
             pcm, audible = self._playback.popleft()
             self._playback_bytes -= len(pcm)
             duration = len(pcm) / (SAMPLE_RATE * 2)
+            # An output that queues returns the bytes it holds, this frame last (LiveAudio): it plays
+            # the frame once those have played. One that plays at once returns None.
+            queued = None
             try:
-                self._output.write(pcm)
+                queued = self._output.write(pcm)
             except OSError as exc:
                 # A live speaker can hiccup; a file that can't be written ends the call.
                 if not self._live:
@@ -228,8 +233,14 @@ class VideoCall:
                 if not self._write_failed:
                     log.warning("could not play call audio (%s)", type(exc).__name__)
                 self._write_failed = True
+            reported = isinstance(queued, Integral) and not isinstance(queued, bool)
+            held = max(0, int(queued)) / (SAMPLE_RATE * 2) if reported else duration
             if audible:
-                self._playing_until = time.monotonic() + duration + SETTLE_SECONDS
+                # The speaker plays it after what its device still buffers (its output_latency). A
+                # refused write (a full queue) says nothing of what it already holds: that still plays.
+                self._playing_until = max(self._playing_until,
+                                          time.monotonic() + held + output_latency(self._output)
+                                          + SETTLE_SECONDS)
                 self._activity = time.monotonic()
             deadline = max(deadline + duration, time.monotonic() - 0.2)
             await asyncio.sleep(max(0.0, deadline - time.monotonic()))
@@ -255,7 +266,10 @@ class VideoCall:
             asyncio.get_running_loop().call_later(1.0, self.media.request_keyframe)
 
     def _gated(self) -> bool:
-        return self.half_duplex and time.monotonic() < self._playing_until + ECHO_TAIL_SECONDS
+        # Capture reaches the call its input_latency after the microphone heard it: the speaker's
+        # echo keeps arriving that much longer.
+        return self.half_duplex and time.monotonic() < (self._playing_until + ECHO_TAIL_SECONDS
+                                                        + input_latency(getattr(self, "_output", None)))
 
     def _upsample(self, pcm: bytes) -> bytes:
         samples = list(struct.unpack(f"<{len(pcm) // 2}h", pcm))

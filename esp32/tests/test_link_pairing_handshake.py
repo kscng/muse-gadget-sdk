@@ -146,12 +146,13 @@ static bool noise_ctrl_attestation_supported(void) { return test_attestation; }
 static uint32_t s_consumed_session;   // a gadget session whose setup committed
 static bool test_set_up;              // a set-up gadget set up again (its journal opens)
 static int64_t test_journal_us;       // how long opening that journal takes (a flash copy)
-static bool config_setup_complete(void) { return test_set_up; }
+typedef enum { CONFIG_SETUP_UNSET, CONFIG_SETUP_DONE, CONFIG_SETUP_UNKNOWN } config_setup_t;   /* config_store.h's */
+static config_setup_t config_setup_state(void) { return test_set_up ? CONFIG_SETUP_DONE : CONFIG_SETUP_UNSET; }
 static bool reprovision_begin_holding_session_tokens(void) { test_now += test_journal_us; return true; }
 // True: the attempt goes on past its start (on_provision()'s refusals); device_key as the request carried it.
 static bool test_provision_starts(uint32_t session_generation, const device_key_binding_t *device_key) {
 """ + starts + """    (void)s_setup_wifi_out; (void)s_setup_wifi_owed_now; (void)s_consumed_session;
-    (void)config_setup_complete; (void)reprovision_begin_holding_session_tokens;
+    (void)reprovision_begin_holding_session_tokens;
     return true;
 }
 """
@@ -331,6 +332,19 @@ class LinkPairingHandshakeTest(unittest.TestCase):
         # After a refused record the next counter's record is refused too, and a session whose first record was
         # refused can't count as having its finished one.
         self.scenario("refused-ends-session")
+
+
+    def test_a_dismiss_after_the_links_end_takes_nothing(self) -> None:
+        # A press seen up under the prompt while a takeover's hello holds it dismisses that session while its link
+        # is up, also once the session has run out; once the link has ended (reset at the disconnect), it resolves
+        # to no session, so the next phone's link is never dropped by it.
+        self.scenario("dismiss-after-link-end")
+
+    def test_a_takeover_that_runs_out_is_named_until_its_link_ends(self) -> None:
+        # A takeover's hello whose client_finished never comes: once its 60 s pass, link_pairing_ran_out_session()
+        # names that session (its prompt is gone, the press that finds it drops its link), also while the lock is
+        # held elsewhere, until the link's end or the next hello (over at once); never a live one.
+        self.scenario("takeover-runs-out")
 
 
 if __name__ == "__main__":

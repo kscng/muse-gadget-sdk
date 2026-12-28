@@ -20,6 +20,8 @@ import asyncio
 import json
 import os
 import re
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +40,7 @@ def state(tmp_path, monkeypatch):
     boot_id = tmp_path / "boot_id"
     boot_id.write_text("boot-1\n")
     monkeypatch.setattr(error_report, "_BOOT_ID", boot_id)
+    monkeypatch.setattr(error_report, "_undone", {}, raising=False)
     return tmp_path
 
 
@@ -247,8 +250,8 @@ def test_every_read_and_save_of_the_record_holds_the_pairings_lock(state, monkey
     real = config.owner_lock
 
     @contextlib.contextmanager
-    def lock(directory=None):
-        with real(directory):
+    def lock(directory=None, **kwargs):
+        with real(directory, **kwargs):
             held.append(True)
             try:
                 yield
@@ -274,3 +277,148 @@ def test_every_read_and_save_of_the_record_holds_the_pairings_lock(state, monkey
         pass
     error_report.mark_sent()
     assert len(seen) >= 6 and all(locked for _, locked in seen), seen
+    # Held elsewhere past RECORD_LOCK_WAIT_S (a cleanup stalled on a hung mount): nothing is read to be saved back, nor
+    # saved, without it.
+    monkeypatch.setattr(error_report, "RECORD_LOCK_WAIT_S", 0.1)
+    seen.clear()
+    with real():
+        with pytest.raises(ValueError):
+            with error_report.watch_run("0.1.0"):
+                raise ValueError("a crash")
+        with error_report.watch_run("0.1.0"):
+            pass
+        assert seen == []
+        error_report.mark_sent(report={"schema_version": 1})
+    assert seen == []
+
+
+def owner_record(n: int) -> dict:
+    return {"access_token": f"synthetic-{n}", "refresh_token": f"fixture-{n}",
+            "access_token_saved_at": int(time.time()), "node_id": "gadget-000001"}
+
+
+def sent_on_a_session(monkeypatch, pairing: dict) -> list:
+    """What the service sends on one session of ``pairing`` that registers. As on a LinkSession, nothing goes once
+    that pairing isn't the saved one (owner_guard)."""
+    sent = []
+
+    class Session:
+        registered_at = None
+
+        def __init__(self, **options):
+            self.registered = asyncio.Event()
+            self.owner_guard = options["owner_guard"]
+
+        async def send(self, message):
+            if not self.owner_guard():
+                raise ConnectionError("not the saved pairing's session")
+            sent.append(message)
+
+        async def run(self, stop):
+            self.registered.set()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            return Outcome.CLOSED
+
+    monkeypatch.setattr("musegadget.service.LinkSession", Session)
+
+    async def scenario():
+        service = Service(identity=Identity("02:00:00:00:00:01"), executor=Executor(Account.current()))
+        await service._session({"vm_id": "test", "vm_name": "test", "vm_auth_token": "unused"}, pairing)
+    asyncio.run(scenario())
+    return sent
+
+
+def test_a_start_while_a_forced_pairing_holds_the_lock_never_hands_the_last_owners_report_to_the_new_one(
+        state, monkeypatch):
+    # `musegadget pair --force` holds the owner lock past RECORD_LOCK_WAIT_S (a slow disk) as the service starts after
+    # a crash. Read then, without the lock, the last owner's crash would be saved back as a report after the pairing
+    # swept it, and go to the new owner's session. The start leaves the record alone, and goes on at once.
+    config.save_pairing(owner_record(1))
+    crash()   # under the first owner
+    monkeypatch.setattr(error_report, "RECORD_LOCK_WAIT_S", 0.2)
+    holding, go = threading.Event(), threading.Event()
+    owned, load = config._owned, error_report._load
+
+    def stalls(directory):   # the pairing's first step under the lock
+        if threading.current_thread().name == "forced-pairing":
+            holding.set()
+            go.wait(20)
+        return owned(directory)
+
+    def loads(directory):
+        saved = load(directory)
+        if holding.is_set() and not go.is_set():   # read while the pairing holds the lock: it finishes meanwhile
+            go.set()
+            pairer.join(20)
+        return saved
+    monkeypatch.setattr(config, "_owned", stalls)
+    monkeypatch.setattr(error_report, "_load", loads)
+    pairer = threading.Thread(target=config.save_pairing, args=(owner_record(2),), name="forced-pairing", daemon=True)
+    pairer.start()
+    try:
+        assert holding.wait(10)
+        started = time.monotonic()
+        with error_report.watch_run("0.2.0"):
+            assert time.monotonic() - started < 5
+            go.set()
+            pairer.join(20)
+            new = config.load_json(config.PAIRING_FILE)
+            assert new["refresh_token"] == "fixture-2"
+            assert sent_on_a_session(monkeypatch, new) == []
+        assert pending_report() is None
+    finally:
+        go.set()
+        pairer.join(20)
+
+
+def test_a_start_that_cannot_take_the_lock_reports_the_last_crash_once_it_is_free(state, monkeypatch):
+    # A cleanup holds the owner lock past RECORD_LOCK_WAIT_S (stalled on a hung mount) as the service starts: the start
+    # goes on at once and leaves the record as the last run left it. The crash is reported once the lock is free: by
+    # the next run if this one stops first, or at this run's next session.
+    monkeypatch.setattr(error_report, "RECORD_LOCK_WAIT_S", 0.2)
+    crash()
+    before = (state / error_report.RECORD_FILE).read_bytes()
+    with config.owner_lock():
+        started = time.monotonic()
+        with error_report.watch_run("0.2.0"):
+            assert time.monotonic() - started < 5
+            assert pending_report() is None
+        assert (state / error_report.RECORD_FILE).read_bytes() == before
+    with error_report.watch_run("0.2.0"):
+        report = pending_report()
+    assert report["reason"] == "unhandled_exception" and report["consecutive_count"] == 1
+
+    error_report.mark_sent()
+    crash()
+    held = config.owner_lock()
+    held.__enter__()
+    try:
+        with error_report.watch_run("0.2.0"):
+            assert pending_report() is None
+            held.__exit__(None, None, None)
+            held = None
+            report = pending_report()   # the service's next session
+            assert report["reason"] == "unhandled_exception" and report["consecutive_count"] == 1
+            error_report.mark_sent(report=report)
+        assert pending_report() is None and not (state / error_report.RECORD_FILE).exists()
+    finally:
+        if held is not None:
+            held.__exit__(None, None, None)
+
+
+def test_a_report_sent_while_the_lock_is_held_is_never_sent_again(state, monkeypatch):
+    # Its removal can't take the lock (a stalled cleanup holds it): this run doesn't send it again, and it goes once
+    # the lock is free.
+    monkeypatch.setattr(error_report, "RECORD_LOCK_WAIT_S", 0.2)
+    config.save_pairing(owner_record(1))
+    crash()
+    pairing = config.load_json(config.PAIRING_FILE)
+    with error_report.watch_run("0.2.0"):
+        with config.owner_lock():
+            first = sent_on_a_session(monkeypatch, pairing)
+            again = sent_on_a_session(monkeypatch, pairing)
+        later = sent_on_a_session(monkeypatch, pairing)
+        assert "pending" not in config.load_json(error_report.RECORD_FILE)
+    assert [message["report"]["reason"] for message in first] == ["unhandled_exception"]
+    assert again == [] and later == []

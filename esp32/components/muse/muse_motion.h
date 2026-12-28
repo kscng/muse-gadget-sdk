@@ -28,6 +28,11 @@ uint32_t muse_motion_poll_ms(void);
 /* Transient playback suppression; never writes the saved speaker setting. */
 bool muse_motion_quiet(void);
 void muse_motion_status(void);
+#if CONFIG_MUSE_SCREEN_ROTATION
+int muse_motion_edge(void);
+unsigned muse_display_turn(void);
+void muse_display_set_turn(unsigned turn);
+#endif
 #else
 static inline bool muse_motion_quiet(void) { return false; }
 #endif

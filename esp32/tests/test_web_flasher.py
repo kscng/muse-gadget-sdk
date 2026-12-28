@@ -469,6 +469,10 @@ class MakeManifestTest(unittest.TestCase):
                                   "Muse Gadget (Test)"], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
             manifest = json.loads((out / "manifest.json").read_text())
+            for part in manifest["builds"][0]["parts"]:
+                flashed = (out / part["path"]).read_bytes()
+                self.assertEqual(part["bytes"], len(flashed))
+                self.assertEqual(part["flash_md5"], hashlib.md5(flashed, usedforsecurity=False).hexdigest())
         self.assertEqual(manifest["version"], "1.0.0+g75d81c33")
         self.assertEqual(manifest["min_flash_bytes"], 0x420000)
         # False would make ESP Web Tools erase every first install unasked.

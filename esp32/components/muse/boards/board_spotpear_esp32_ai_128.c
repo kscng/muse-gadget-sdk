@@ -36,6 +36,7 @@
 #include <math.h>
 #include <string.h>
 #include "driver/i2s_std.h"
+#include "muse_adapter_draw.h"
 #include "muse_audio.h"
 #include "spotpear_pcm.h"
 #include "muse_board.h"
@@ -60,7 +61,6 @@ static muse_gpio_button_t s_talk;
 static esp_err_t init(void)
 {
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_talk, GPIO_NUM_0), TAG, "boot button");
-    s_talk.pressed = gpio_get_level(GPIO_NUM_0) == 0;
     return ESP_OK;
 }
 
@@ -140,7 +140,8 @@ static lv_display_t *display_start(lv_indev_t **touch)
         .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
     };
     lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
-    if (!disp) {
+    const esp_lv_adapter_draw_bitmap_callbacks_t draw = { .custom_draw_bitmap = muse_adapter_draw_bitmap };
+    if (!disp || esp_lv_adapter_set_draw_bitmap_callbacks(disp, &draw, NULL) != ESP_OK) {
         return NULL;
     }
 

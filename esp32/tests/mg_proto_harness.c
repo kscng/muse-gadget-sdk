@@ -2813,6 +2813,38 @@ static void test_stream(void)
     write_hex(&p, MG_CH_CONTROL, "1d 02 01 01 01");
     CHECK(note_is(-1, MG_CH_CONTROL, "19 1d 01 0400") && !mg_play_active(&pl));
     mg_proto_claim_audio(&p, false);
+    /* A sound that waits for the client (mg_proto_claim_audio_idle): never claimed over an open stream, which
+     * goes on untouched; claimed once none is open, and a start then is busy. */
+    write_hex(&p, MG_CH_CONTROL, "1d 02 01 01 01");
+    clear_notes();
+    CHECK(!mg_proto_claim_audio_idle(&p) && !nnotes && mg_play_active(&pl) && !p.audio_claimed);
+    write_hex(&p, MG_CH_CONTROL, "1d 03 01");
+    CHECK(!mg_play_active(&pl));
+    clear_notes();
+    CHECK(mg_proto_claim_audio_idle(&p) && !nnotes && p.audio_claimed);
+    /* A reply starting under it is taken (buffer_update, not busy) and held, and says so for the sound to stop;
+     * the release lets it play. */
+    write_hex(&p, MG_CH_CONTROL, "1d 02 01 01 01");
+    CHECK(nnotes == 1 && notes[0].d[0] == 0x1d && notes[0].d[1] == 0x05 && mg_play_active(&pl));
+    CHECK(p.audio_paused && mg_proto_play_held(&p) && mg_proto_sound_yield_owed(&p));
+    mg_proto_claim_audio(&p, false);
+    CHECK(!p.audio_paused && !mg_proto_play_held(&p) && !mg_proto_sound_yield_owed(&p) && mg_play_active(&pl));
+    /* A bench sound's claim (mg_proto_claim_audio) still refuses a start: busy. */
+    write_hex(&p, MG_CH_CONTROL, "1d 03 01");
+    mg_proto_claim_audio(&p, true);
+    clear_notes();
+    write_hex(&p, MG_CH_CONTROL, "1d 02 01 01 01");
+    CHECK(note_is(-1, MG_CH_CONTROL, "19 1d 01 0400") && !mg_play_active(&pl) && !mg_proto_sound_yield_owed(&p));
+    mg_proto_claim_audio(&p, false);
+    /* Stopped (drop) with the playback task still writing its last chunk and tail: not claimed until it's done. */
+    write_hex(&p, MG_CH_CONTROL, "1d 02 01 01 01");
+    pl.writing = true;
+    write_hex(&p, MG_CH_CONTROL, "1d 03 01");
+    CHECK(!mg_play_active(&pl));
+    CHECK(!mg_proto_claim_audio_idle(&p) && !p.audio_claimed);
+    pl.writing = false;
+    CHECK(mg_proto_claim_audio_idle(&p) && p.audio_claimed);
+    mg_proto_claim_audio(&p, false);
     /* A push-to-talk turn: a playing stream ends (drop), but a start during
      * the turn is taken (buffer_update, not busy) and waits; the throughput
      * test is refused meanwhile. */
@@ -5378,6 +5410,61 @@ static void test_reply_stream(void)
  * A chirp (or any sound of the device's) during a call's reply pauses the call's one stream and resumes it
  * after: no stop_streaming, no flush, nothing lost; Data during the sound is kept, and a start_streaming
  * then is taken and waits the same way. Outside a call the sound still ends a reply (test_stream). */
+/* A sound that gives way (mg_proto_claim_audio_idle): a reply held for it that ends without playing (stop
+ * drop, stop keep with nothing buffered, a replacing start's end, a disconnect) leaves nothing owed, so the
+ * sound isn't stopped for a reply that's gone. */
+static void test_sound_yield_ends_with_the_reply(void)
+{
+    static mg_play_t pl;
+    mg_play_init(&pl, 16384);
+    mg_proto_config_t cfg = { .play = &pl };
+    mg_proto_ops_t ops = base_ops();
+    ops.play_kick = f_kick;
+    static mg_proto_t p;
+    mg_proto_init(&p, &cfg, &ops, NULL);
+    mg_proto_connect(&p);
+    mg_proto_set_mtu(&p, 247);
+    mg_proto_subscribe(&p, MG_CH_CONTROL, true);
+    mg_proto_subscribe(&p, MG_CH_DATA, true);
+    CHECK(mg_proto_claim_audio_idle(&p) && p.audio_claimed && mg_proto_speaker_claimed(&p));
+    for (int how = 0; how < 3; how++) {
+        write_hex(&p, MG_CH_CONTROL, "1d 02 01 01 01");
+        CHECK(mg_play_active(&pl) && mg_proto_sound_yield_owed(&p));
+        if (how == 0) write_hex(&p, MG_CH_CONTROL, "1d 03 01");   /* stop, drop */
+        if (how == 1) write_hex(&p, MG_CH_CONTROL, "1d 03 00");   /* stop, keep: nothing buffered */
+        if (how == 2) {
+            mg_proto_disconnect(&p);
+            CHECK(!mg_play_active(&pl) && !p.audio_paused && !mg_proto_sound_yield_owed(&p));
+            mg_proto_connect(&p);
+            mg_proto_set_mtu(&p, 247);
+            mg_proto_subscribe(&p, MG_CH_CONTROL, true);
+            mg_proto_subscribe(&p, MG_CH_DATA, true);
+        }
+        CHECK(!p.audio_paused && !mg_proto_sound_yield_owed(&p) && p.audio_claimed);
+        if (pl.state == MG_PLAY_DONE) mg_proto_stream_finished(&p);
+        CHECK(!mg_play_active(&pl));
+    }
+    /* Kept with audio buffered, it still wants to play: owed until the sound lets it. */
+    static uint8_t sbc[600];
+    size_t n = sbc_frames(sbc, sizeof(sbc));
+    write_hex(&p, MG_CH_CONTROL, "1d 02 01 01 01");
+    mg_proto_write(&p, MG_CH_DATA, sbc, n);
+    CHECK(pl.len > 0);
+    write_hex(&p, MG_CH_CONTROL, "1d 03 00");
+    CHECK(pl.state == MG_PLAY_DRAINING && mg_proto_sound_yield_owed(&p));
+    mg_proto_claim_audio(&p, false);
+    CHECK(!mg_proto_sound_yield_owed(&p) && !mg_proto_play_held(&p) && !mg_proto_speaker_claimed(&p));
+    write_hex(&p, MG_CH_CONTROL, "1d 03 01");   /* the draining reply above goes first */
+    /* An OTA's media stop (mg_ble.c's smp_media_stop: stop, DONE, finished) under a held reply owes nothing either. */
+    CHECK(mg_proto_claim_audio_idle(&p));
+    write_hex(&p, MG_CH_CONTROL, "1d 02 01 01 01");
+    mg_proto_write(&p, MG_CH_DATA, sbc, n);
+    mg_play_stop(&pl, false);
+    pl.state = MG_PLAY_DONE;
+    mg_proto_stream_finished(&p);
+    CHECK(!mg_play_active(&pl) && !p.audio_paused && !mg_proto_sound_yield_owed(&p) && p.audio_claimed);
+}
+
 static void test_own_sound_in_call(void)
 {
     static mg_play_t pl;
@@ -7762,6 +7849,8 @@ static void test_output_proof(void)
 
 /* ---- the held live turn ---- */
 
+static bool (*ht_ptt_off)(void *ctx);   /* the board's ptt_off hook, for the setups below (NULL: none) */
+
 /* The connect burst on a set-up gadget whose audio_codec says LC3 (where LC3 is built): the link is up,
  * nothing subscribed, no proof, push-to-talk off; the offline clip queue on, with room. */
 static void ht_setup(mg_proto_t *p, bool queue_on)
@@ -7777,6 +7866,7 @@ static void ht_setup(mg_proto_t *p, bool queue_on)
     ops.capq_alloc = cs_alloc;
     ops.capq_free = cs_free;
     ops.data_room = cs_data_room;
+    ops.ptt_off = ht_ptt_off;
     ops.random = f_random;
     ops.proof_key = f_proof_key;
     ops.proof_clear = f_proof_clear;
@@ -7837,6 +7927,269 @@ static bool ht_clip_is(const uint8_t *b, size_t n, uint32_t frames)
         }
     }
     return true;
+}
+
+/* The Data received holds frames first..last-1 at byte off, whole and in order. */
+static bool cs_rx_has(size_t off, uint32_t first, uint32_t last)
+{
+    uint8_t f[60];
+    if (cs_rx_len < off + (last - first) * 60) {
+        fprintf(stderr, "  received %zu bytes, want frames %u..%u at %zu\n", cs_rx_len, (unsigned)first,
+                (unsigned)last - 1, off);
+        return false;
+    }
+    for (uint32_t k = first; k < last; k++) {
+        cs_frame(f, k);
+        if (memcmp(cs_rx + off + (k - first) * 60, f, 60) != 0) {
+            fprintf(stderr, "  frame %u differs at %zu\n", (unsigned)k, off + (k - first) * 60);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The gestures and stop_mics the client got from index from on, in order, as "D" (button_down), "U" (button_up) and
+ * "S" (stop_mic), each with the Data received before it ("D@0 U@360 S@360"). */
+static const char *cs_marks(int from)
+{
+    static char s[256];
+    size_t n = 0;
+    s[0] = 0;
+    for (int i = from; i < cs_nctl && n + 16 < sizeof(s); i++) {
+        char c = cs_ctl[i].m[0] == mg_command_stop_mic                                          ? 'S'
+                 : cs_ctl[i].m[0] == mg_command_gesture && cs_ctl[i].m[1] == mg_gesture_button_down ? 'D'
+                 : cs_ctl[i].m[0] == mg_command_gesture && cs_ctl[i].m[1] == mg_gesture_button_up   ? 'U'
+                                                                                                    : 0;
+        if (c) {
+            n += (size_t)snprintf(s + n, sizeof(s) - n, "%s%c@%zu", n ? " " : "", c, cs_ctl[i].at);
+        }
+    }
+    return s;
+}
+
+/* An earlier capture in front of a held turn: the client proven and ready, a capture's frames 100..109 with the
+ * stack taking 100..103 only (104..109, button_up and stop_mic wait); a re-proof's challenge (the earlier capture's
+ * bound armed there: returned); 1 s later a held press of 20 frames, still recording (now its start + 160 ms), the
+ * clip queue on (it can take the turn) or off. What the client gets is counted from here. */
+static uint32_t ht_front(mg_proto_t *p, uint32_t t0, bool queue_on)
+{
+    uint8_t f[60];
+    ht_setup(p, queue_on);
+    ht_client_ready(p, true);
+    now = t0;
+    CHECK(mg_proto_gesture(p, mg_gesture_button_down) && mg_proto_live_begin(p, mg_data_type_audio_sbc));
+    for (uint32_t k = 100; k < 110; k++) {
+        if (k == 104) {
+            cs_slots = cs_inflight;   /* the stack takes no more: the rest waits */
+        }
+        cs_frame(f, k);
+        CHECK(mg_proto_send_data(p, f, 60));
+    }
+    og_end(p);
+    CHECK(cs_rx_len == 4 * 60 && mg_proto_capture_held(p) == 6 * 60);
+    og_challenge(p);
+    uint32_t bound = p->capq.stale_at;
+    CHECK(p->capq.stale_armed && bound == now + MG_OUTPUT_STALE_MS);
+    cs_slots = 1000;
+    mg_proto_capture_pump(p);   /* the challenge's answer; what waits stays held */
+    now += 1000;
+    ht_press(p, 20);
+    CHECK(mg_proto_held_turn(p) && mg_proto_held_turn_queueable(p) == queue_on && mg_proto_capture_held(p) == 26 * 60);
+    cs_rx_len = 0, cs_nctl = 0, cs_inflight = 0;
+    return bound;
+}
+
+/* ---- the optional ptt_off hook (a board's) ----
+ * Told at every switch of push-to-talk to off, where it changes: an off and an on in one set_settings, and two
+ * set_settings queued behind a reply and run in one pump, each count. Asking for the cut: a press held for the client
+ * goes unsent whole (the client proven and ready after it gets nothing of it), and a live capture's audio not yet sent
+ * goes, its stop_mic still coming at its end. */
+static int pto_calls;
+static bool pto_cut;
+static bool f_ptt_off(void *ctx)
+{
+    (void)ctx;
+    pto_calls++;
+    return pto_cut;
+}
+
+static void test_ptt_off_hook(void)
+{
+    static mg_proto_t p;
+    uint8_t f[60];
+    ht_ptt_off = f_ptt_off;
+    ht_setup(&p, false);
+    pto_calls = 0, pto_cut = false;
+    write_hex(&p, MG_CH_CONTROL, "41 02 01");
+    CHECK(mg_proto_ptt_enabled(&p) && pto_calls == 0);
+    write_hex(&p, MG_CH_CONTROL, "41 02 00 02 01");   /* off, then on, in one write */
+    CHECK(mg_proto_ptt_enabled(&p) && pto_calls == 1);
+    mg_proto_subscribe(&p, MG_CH_CONTROL, true);
+    cs_slots = 0;   /* the stack out of buffers: request_status's reply waits, and the commands after it */
+    write_hex(&p, MG_CH_CONTROL, "0a");
+    write_hex(&p, MG_CH_CONTROL, "41 02 00");
+    write_hex(&p, MG_CH_CONTROL, "41 02 01");
+    CHECK(p.cmdq.n == 2 && mg_proto_ptt_enabled(&p) && pto_calls == 1);
+    cs_slots = 1000;
+    mg_proto_capture_pump(&p);   /* the reply, then both, in one pump */
+    CHECK(p.cmdq.n == 0 && mg_proto_ptt_enabled(&p) && pto_calls == 2);
+    mg_proto_disconnect(&p);
+    printf("ptt_off: an off and an on in one write, and two queued in one pump: each off told\n");
+
+    /* A press held for the client (push-to-talk on, not proven, not ready): switched off and on in one write, the
+     * cut asked; then the client proven and ready: nothing of the press (no button_down, no audio). */
+    ht_setup(&p, false);
+    pto_calls = 0, pto_cut = true;
+    write_hex(&p, MG_CH_CONTROL, "41 02 01");
+    now = 600000;
+    ht_press(&p, 50);
+    CHECK(mg_proto_held_turn(&p) && mg_proto_held_turn_bytes(&p) == 50 * 60);
+    write_hex(&p, MG_CH_CONTROL, "41 02 00 02 01");
+    CHECK(pto_calls == 1 && !mg_proto_held_turn(&p) && !p.live && !mg_proto_capture_pending(&p));
+    cs_frame(f, 50);
+    CHECK(!mg_proto_send_data(&p, f, 60));   /* the capture ends there */
+    ht_client_ready(&p, true);
+    CHECK(cs_rx_len == 0 && cs_ctl_index(mg_command_gesture, 0) < 0 && cs_ctl_index(mg_command_stop_mic, 0) < 0);
+    mg_proto_disconnect(&p);
+
+    /* A new proof pending (push-to-talk held for it), the client asks push-to-talk on, a press is held, then the
+     * client asks it off: that off is told and the cut asked; asked on again and proven, nothing of the press goes. */
+    ht_setup(&p, false);
+    mg_proto_subscribe(&p, MG_CH_CONTROL, true);
+    mg_proto_subscribe(&p, MG_CH_DATA, true);
+    write_hex(&p, MG_CH_CONTROL, "41 02 01");
+    pto_calls = 0, pto_cut = true;
+    og_challenge(&p);
+    CHECK(pto_calls == 1 && !mg_proto_ptt_enabled(&p));
+    write_hex(&p, MG_CH_CONTROL, "41 02 01");   /* asked on: held for the proof */
+    now = 650000;
+    ht_press(&p, 20);
+    CHECK(mg_proto_held_turn(&p));
+    write_hex(&p, MG_CH_CONTROL, "41 02 00");   /* asked off */
+    CHECK(pto_calls == 2 && !mg_proto_held_turn(&p) && !mg_proto_capture_pending(&p));
+    write_hex(&p, MG_CH_CONTROL, "41 02 01");
+    {
+        uint8_t cmac[32];
+        unhex(PROOF_VECTORS[0].cmac, cmac, 32);
+        proof_write(&p, mg_token_proof_confirm, cmac, 32);
+    }
+    mg_proto_capture_pump(&p);
+    CHECK(mg_proto_ptt_enabled(&p) && cs_rx_len == 0 && cs_ctl_index(mg_command_gesture, 0) < 0 &&
+          cs_ctl_index(mg_command_stop_mic, 0) < 0);
+    mg_proto_disconnect(&p);
+    printf("ptt_off: asked on, then off, while a new proof is pending: told, the held press cut\n");
+
+    /* A live capture (proven, ready), the stack out of buffers after 10 frames: switched off, the cut asked, the 10
+     * frames waiting go unsent; the 10 that went stay, and its end (stop_mic) comes. */
+    ht_setup(&p, false);
+    ht_client_ready(&p, true);
+    pto_calls = 0, pto_cut = true;
+    CHECK(mg_proto_gesture(&p, mg_gesture_button_down) && mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+    for (uint32_t k = 0; k < 20; k++) {
+        if (k == 10) {
+            cs_slots = cs_inflight;
+        }
+        cs_frame(f, k);
+        CHECK(mg_proto_send_data(&p, f, 60));
+    }
+    CHECK(cs_rx_len == 10 * 60 && mg_proto_capture_held(&p) == 10 * 60);
+    write_hex(&p, MG_CH_CONTROL, "41 02 00");
+    CHECK(pto_calls == 1 && mg_proto_capture_held(&p) == 0 && p.live);
+    cs_slots = 1000;
+    og_end(&p);
+    mg_proto_capture_pump(&p);
+    CHECK(cs_frames_are(0, 10) && cs_ctl_index(mg_command_stop_mic, 0) >= 0 && !mg_proto_capture_pending(&p));
+    mg_proto_disconnect(&p);
+
+    /* An earlier capture whose last 2 frames, button_up and stop_mic wait for the link; then a press whose button_down,
+     * 10 frames, a button_up the stack refused (its post-roll starting) and 2 more frames wait too. Switched off, the
+     * cut asked: nothing of the press's audio goes. The earlier capture goes whole, its button_up and stop_mic after
+     * it; then the press's button_down and button_up, and its stop_mic at its end, all after the earlier audio. */
+    ht_setup(&p, false);
+    ht_client_ready(&p, true);
+    pto_calls = 0, pto_cut = true;
+    CHECK(mg_proto_gesture(&p, mg_gesture_button_down) && mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+    for (uint32_t k = 0; k < 5; k++) {
+        if (k == 3) {
+            cs_slots = cs_inflight;
+        }
+        cs_frame(f, k);
+        CHECK(mg_proto_send_data(&p, f, 60));
+    }
+    og_end(&p);
+    int ctl0 = cs_nctl;
+    CHECK(mg_proto_gesture(&p, mg_gesture_button_down) && mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+    for (uint32_t k = 100; k < 112; k++) {
+        if (k == 110) {
+            CHECK(mg_proto_gesture(&p, mg_gesture_button_up));   /* refused: queued, the post-roll after it */
+        }
+        cs_frame(f, k);
+        CHECK(mg_proto_send_data(&p, f, 60));
+    }
+    CHECK(cs_rx_len == 3 * 60 && mg_proto_capture_held(&p) == 14 * 60);
+    write_hex(&p, MG_CH_CONTROL, "41 02 00");
+    CHECK(pto_calls == 1 && mg_proto_capture_held(&p) == 2 * 60 && p.live);
+    cs_slots = 1000;
+    mg_proto_capture_pump(&p);
+    mg_proto_live_end(&p, true);
+    mg_proto_capture_pump(&p);
+    CHECK(cs_frames_are(0, 5) && !mg_proto_capture_pending(&p));
+    static const uint8_t want[][2] = {{mg_command_gesture, mg_gesture_button_up}, {mg_command_stop_mic, 0},
+                                      {mg_command_gesture, mg_gesture_button_down},
+                                      {mg_command_gesture, mg_gesture_button_up}, {mg_command_stop_mic, 0}};
+    int got = 0;
+    for (int i = ctl0; i < cs_nctl; i++) {
+        uint8_t m0 = cs_ctl[i].m[0], m1 = m0 == mg_command_gesture ? cs_ctl[i].m[1] : 0;
+        if (m0 != mg_command_gesture && m0 != mg_command_stop_mic) {
+            continue;
+        }
+        CHECK(got < 5 && m0 == want[got][0] && m1 == want[got][1] && cs_ctl[i].at == 5 * 60);
+        got++;
+    }
+    CHECK(got == 5);
+    mg_proto_disconnect(&p);
+
+    /* A client's capture, ended unproven, waits in front of a held press (its staleness bound armed at its end); the
+     * cut drops the press, by a challenge and by set_settings: the waiting capture keeps the bound it had, from its
+     * end (not disarmed, not re-armed from the cut), and is discarded at MG_OUTPUT_STALE_MS after that end. */
+    for (int how = 0; how < 2; how++) {
+        ht_setup(&p, false);
+        mg_proto_subscribe(&p, MG_CH_CONTROL, true);
+        mg_proto_subscribe(&p, MG_CH_DATA, true);
+        write_hex(&p, MG_CH_CONTROL, "41 02 01");
+        pto_calls = 0, pto_cut = true;
+        now = 700000 + (uint32_t)how * 100000;
+        CHECK(mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+        for (uint32_t k = 0; k < 5; k++) {
+            cs_frame(f, k);
+            CHECK(mg_proto_send_data(&p, f, 60));
+        }
+        mg_proto_live_end(&p, true);
+        uint32_t ended = now, bound = p.capq.stale_at;
+        CHECK(p.capq.stale_armed);
+        now += 1000;
+        ht_press(&p, 20);
+        CHECK(mg_proto_held_turn(&p) && mg_proto_capture_pending(&p));
+        now += 1000;
+        if (how == 0) {
+            og_challenge(&p);
+        } else {
+            write_hex(&p, MG_CH_CONTROL, "41 02 00");
+        }
+        CHECK(pto_calls == 1 && !mg_proto_held_turn(&p) && mg_proto_capture_pending(&p) && p.capq.stale_armed &&
+              p.capq.stale_at == bound);
+        now = ended + MG_OUTPUT_STALE_MS - 1;
+        mg_proto_capture_pump(&p);
+        CHECK(mg_proto_capture_pending(&p));
+        now = ended + MG_OUTPUT_STALE_MS;
+        mg_proto_capture_pump(&p);
+        CHECK(!mg_proto_capture_pending(&p) && p.capq.proof_stale == 1 && cs_rx_len == 0);
+        mg_proto_disconnect(&p);
+    }
+    ht_ptt_off = NULL;
+    printf("ptt_off, the cut: a held press goes unsent whole; a live capture's 10 waiting frames go, its end comes; a "
+           "press with a refused button_up behind an earlier capture: none of its audio, the earlier one whole; a "
+           "cut by a challenge or by set_settings leaves the waiting output its bound\n");
 }
 
 static void test_held_turn(void)
@@ -8065,6 +8418,363 @@ static void test_held_turn(void)
     CHECK(!mg_proto_held_turn(&p) && cs_frames_are(0, 10));
     mg_proto_disconnect(&p);
     printf("held turn, bench switch: proven, live at the client's ready (10 frames)\n");
+
+    /* (i) An earlier capture still waiting for the link when the client proves itself again (its bound armed at the
+     * challenge), then a held turn the clip queue can take: at the bound the earlier capture's 6 waiting frames,
+     * button_up and stop_mic go unsent and counted, and the held turn stays whole. Taken at its deadline it's a clip
+     * of its 20 frames, and the match after sends nothing; or the match past the bound sends its 20 frames alone. */
+    for (int live = 0; live < 2; live++) {
+        ht_setup(&p, true);
+        ht_client_ready(&p, true);
+        now = 600000 + (uint32_t)live * 100000;
+        CHECK(mg_proto_gesture(&p, mg_gesture_button_down) && mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+        for (uint32_t k = 100; k < 110; k++) {
+            if (k == 104) {
+                cs_slots = cs_inflight;   /* the stack takes no more: the rest waits */
+            }
+            cs_frame(f, k);
+            CHECK(mg_proto_send_data(&p, f, 60));
+        }
+        og_end(&p);
+        CHECK(cs_rx_len == 4 * 60 && mg_proto_capture_held(&p) == 6 * 60);
+        og_challenge(&p);
+        uint32_t bound = p.capq.stale_at;
+        CHECK(p.capq.stale_armed && bound == now + MG_OUTPUT_STALE_MS);
+        cs_slots = 1000, cs_rx_len = 0;
+        mg_proto_capture_pump(&p);   /* the stack takes the challenge's answer; what waits stays held */
+        CHECK(cs_rx_len == 0 && mg_proto_capture_held(&p) == 6 * 60);
+        now += 1000;
+        ht_press(&p, 20);
+        CHECK(mg_proto_held_turn(&p) && mg_proto_held_turn_queueable(&p) && mg_proto_capture_held(&p) == 26 * 60);
+        cs_nctl = 0;   /* what the client gets from here */
+        uint8_t cmac[32];
+        unhex(PROOF_VECTORS[0].cmac, cmac, 32);
+        if (!live) {
+            now = bound - 1;
+            mg_proto_capture_pump(&p);
+            CHECK(p.capq.proof_stale == 0 && mg_proto_capture_held(&p) == 26 * 60);
+            now = bound;
+            mg_proto_capture_pump(&p);
+            CHECK(p.capq.proof_stale == 1 && p.capq.proof_stale_bytes == 6 * 60);
+            CHECK(mg_proto_take_output_note(&p, &bytes) == MG_OUT_NOTE_STALE && bytes == 6 * 60);
+            CHECK(mg_proto_held_turn(&p) && mg_proto_held_turn_bytes(&p) == 20 * 60 &&
+                  mg_proto_capture_held(&p) == 20 * 60);
+            now = p.capq.ht_ms + MG_HELD_TURN_MS;
+            CHECK(mg_proto_held_turn_due(&p) && mg_proto_held_turn_queueable(&p));
+            n = mg_proto_held_turn_take(&p, clip, sizeof(clip));
+            CHECK(ht_clip_is(clip, n, 20) && !mg_proto_capture_pending(&p));
+            proof_write(&p, mg_token_proof_confirm, cmac, 32);
+            write_hex(&p, MG_CH_CONTROL, "41 02 01");
+            mg_proto_capture_pump(&p);
+            CHECK(og_result_at(true) >= 0 && cs_rx_len == 0 && cs_ctl_index(mg_command_gesture, 0) < 0 &&
+                  cs_ctl_index(mg_command_stop_mic, 0) < 0);
+        } else {
+            now = bound + 100;
+            proof_write(&p, mg_token_proof_confirm, cmac, 32);
+            write_hex(&p, MG_CH_CONTROL, "41 02 01");
+            mg_proto_capture_pump(&p);
+            CHECK(og_result_at(true) >= 0 && !mg_proto_held_turn(&p) && p.capq.proof_stale == 1 &&
+                  p.capq.proof_stale_bytes == 6 * 60 && cs_frames_are(0, 20));
+            int down = cs_ctl_index(mg_command_gesture, 0);
+            CHECK(down >= 0 && cs_ctl[down].m[1] == mg_gesture_button_down && cs_ctl[down].at == 0 &&
+                  cs_ctl_index(mg_command_stop_mic, 0) < 0);
+            og_end(&p);
+            mg_proto_capture_pump(&p);
+            int stop = cs_ctl_index(mg_command_stop_mic, 0);
+            CHECK(stop > down && cs_ctl[stop].at == 20 * 60 && !mg_proto_capture_pending(&p));
+        }
+        mg_proto_disconnect(&p);
+    }
+    printf("held turn, an earlier capture's output past its bound in front of it: discarded and counted (6 frames); "
+           "the turn kept whole: a clip of its 20 frames, or live alone at the match\n");
+
+    /* (j) The staleness bound discards only output still held when it passes. Once the proof matches (or the bench
+     * switch), what waited in front of the held turn is no longer held: it drains as the link takes it, however long
+     * that takes, and no later pump discards it. The match comes 1 ms before the earlier capture's bound, push-to-talk
+     * still off (the held turn stays held), with room for two notifications: the result and frames 104..107 go. The
+     * stack stays full across the bound and 1 s past it: nothing is discarded. Then it takes everything: 108..109,
+     * button_up and stop_mic, the earlier capture whole; push-to-talk on: the held turn live after it, whole. */
+    {
+        uint8_t cmac[32];
+        unhex(PROOF_VECTORS[0].cmac, cmac, 32);
+        uint32_t bound = ht_front(&p, 800000, true);
+        now = bound - 1;
+        cs_slots = 2;
+        proof_write(&p, mg_token_proof_confirm, cmac, 32);
+        CHECK(og_result_at(true) >= 0 && cs_frames_are(104, 108) && mg_proto_held_turn(&p) &&
+              !mg_proto_ptt_enabled(&p));
+        for (now = bound; now <= bound + 1000; now += 20) {
+            mg_proto_capture_pump(&p);   /* the worker's rounds, the stack still full */
+        }
+        CHECK(p.capq.proof_stale == 0 && mg_proto_capture_held(&p) == 22 * 60 && mg_proto_held_turn(&p));
+        cs_slots = 1000;
+        mg_proto_capture_pump(&p);
+        CHECK(cs_frames_are(104, 110) && !strcmp(cs_marks(0), "U@360 S@360") && mg_proto_held_turn(&p) &&
+              p.capq.proof_stale == 0);
+        write_hex(&p, MG_CH_CONTROL, "41 02 01");   /* push-to-talk on: ready */
+        mg_proto_capture_pump(&p);
+        CHECK(!mg_proto_held_turn(&p) && cs_rx_len == 26 * 60 && cs_rx_has(6 * 60, 0, 20));
+        og_end(&p);
+        mg_proto_capture_pump(&p);
+        CHECK(!strcmp(cs_marks(0), "U@360 S@360 D@360 U@1560 S@1560") && !mg_proto_capture_pending(&p) &&
+              p.capq.proof_stale == 0);
+        if (failures) {
+            fprintf(stderr, "  (j) marks: %s; proof_stale %u\n", cs_marks(0), (unsigned)p.capq.proof_stale);
+        }
+        mg_proto_disconnect(&p);
+    }
+    printf("held turn, the earlier capture released 1 ms before its bound, the stack full past it: never discarded; it "
+           "drains whole (frames 104-109, button_up, stop_mic), then the turn live at push-to-talk on (20 frames)\n");
+
+    /* (k) A retry challenge whose answer the stack holds across the earlier capture's bound (every pump stops at the
+     * waiting answer), then the held turn taken for the clip queue at its deadline. The earlier capture goes at its
+     * bound whatever waits on Control, counted once (k=0); the take never lifts its bound, whether no pump ran between
+     * the bound and the take (k=1) or the bound was still ahead at the take (k=2: armed by a challenge while the turn
+     * was still recording, the turn's deadline first). The clip is the turn's frames, whole; the client proven after
+     * gets nothing of the earlier capture. */
+    for (int k = 0; k < 3; k++) {
+        int fail0 = failures;
+        uint32_t bound, frames = 20;
+        if (k < 2) {
+            bound = ht_front(&p, 900000 + (uint32_t)k * 100000, true);
+            uint32_t ended = now;
+            og_end(&p);   /* the turn ends */
+            now = bound - 1000;
+            cs_slots = 0;
+            og_challenge(&p);   /* the retry: its answer waits */
+            CHECK(mg_proto_proof_answer_pending(&p));
+            if (k == 0) {
+                now = bound + 10;
+                mg_proto_capture_pump(&p);
+                CHECK(p.capq.proof_stale == 1 && p.capq.proof_stale_bytes == 6 * 60 &&
+                      mg_proto_capture_held(&p) == 20 * 60 && mg_proto_held_turn(&p) &&
+                      mg_proto_proof_answer_pending(&p));
+                CHECK(mg_proto_take_output_note(&p, &bytes) == MG_OUT_NOTE_STALE && bytes == 6 * 60);
+                /* The worker late: the turn's own bound has passed too; the clip queue still wins. */
+                now = ended + MG_OUTPUT_STALE_MS;
+                mg_proto_capture_pump(&p);
+                CHECK(mg_proto_held_turn(&p) && mg_proto_held_turn_bytes(&p) == 20 * 60 && p.capq.proof_stale == 1);
+            }
+        } else {
+            ht_setup(&p, true);
+            ht_client_ready(&p, true);
+            now = 1100000;
+            CHECK(mg_proto_gesture(&p, mg_gesture_button_down) && mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+            for (uint32_t i = 100; i < 110; i++) {
+                if (i == 104) {
+                    cs_slots = cs_inflight;
+                }
+                cs_frame(f, i);
+                CHECK(mg_proto_send_data(&p, f, 60));
+            }
+            og_end(&p);
+            CHECK(!p.capq.stale_armed && mg_proto_capture_held(&p) == 6 * 60);   /* proven: draining, unbounded */
+            write_hex(&p, MG_CH_CONTROL, "41 02 00");   /* push-to-talk off: the next press is held */
+            now += 500;
+            ht_press(&p, 20);
+            now += 340;
+            og_challenge(&p);   /* the turn still recording; the answer waits for the stack */
+            bound = now + MG_OUTPUT_STALE_MS;
+            CHECK(p.capq.stale_armed && p.capq.stale_at == bound);
+            cs_slots = 1000;
+            mg_proto_capture_pump(&p);
+            CHECK(mg_proto_capture_held(&p) == 26 * 60);
+            for (; frames < 40; frames++) {
+                cs_frame(f, frames);
+                CHECK(mg_proto_send_data(&p, f, 60));
+                now += 8;
+            }
+            og_end(&p);
+            cs_rx_len = 0, cs_nctl = 0, cs_inflight = 0;
+        }
+        if (k > 0) {
+            now = p.capq.ht_ms + MG_HELD_TURN_MS;
+        }
+        CHECK(mg_proto_held_turn_due(&p) && mg_proto_held_turn_queueable(&p));
+        n = mg_proto_held_turn_take(&p, clip, sizeof(clip));
+        CHECK(ht_clip_is(clip, n, frames));
+        if (k > 0) {
+            CHECK(mg_proto_capture_pending(&p) && p.capq.stale_armed && p.capq.stale_at == bound);
+        }
+        if (k == 2) {
+            now = bound - 1;
+            mg_proto_capture_pump(&p);
+            CHECK(p.capq.proof_stale == 0 && mg_proto_capture_held(&p) == 6 * 60);
+            now = bound;
+        }
+        cs_slots = 1000;
+        mg_proto_capture_pump(&p);
+        CHECK(p.capq.proof_stale == 1 && p.capq.proof_stale_bytes == 6 * 60 && !mg_proto_capture_pending(&p));
+        now += 1000;
+        og_prove(&p, true);
+        write_hex(&p, MG_CH_CONTROL, "41 02 01");
+        mg_proto_capture_pump(&p);
+        CHECK(og_result_at(true) >= 0 && cs_rx_len == 0 && !strcmp(cs_marks(0), "") && p.capq.proof_stale == 1);
+        if (failures != fail0) {
+            fprintf(stderr, "  (k=%d) rx %zu, marks: %s; proof_stale %u (%u bytes)\n", k, cs_rx_len, cs_marks(0),
+                    (unsigned)p.capq.proof_stale, (unsigned)p.capq.proof_stale_bytes);
+        }
+        mg_proto_disconnect(&p);
+    }
+    printf("held turn, a retry challenge's answer held across the earlier capture's bound, the turn taken at its "
+           "deadline: the earlier capture discarded at its bound, counted once; the take keeps its bound (a pump past "
+           "it, none, the bound still ahead); nothing of it after the proof\n");
+
+    /* (l) Once the earlier capture is discarded at its bound, its bound is spent: the held turn, recording or ended, is
+     * bound only by its own end (MG_OUTPUT_STALE_MS after it, when the clip queue can't take it), never by the earlier
+     * capture's, and the discard is counted once. l=0: the clip queue (partly full) stops fitting the turn as it grows
+     * past the bound, the client unproven: the turn records on, whole, and goes live once the client is proven and
+     * ready. l=1: a proven client turns the queue off before push-to-talk, the turn ended: kept, live at push-to-talk
+     * on. l=2: the same, push-to-talk only at the turn's own bound: kept 1 ms before it, discarded and counted at it.
+     * l=3: no clip queue at all, the turn recording across the bound and 3 s past a retry challenge made while it
+     * records: as l=0 (a turn still recording has no bound of its own yet). */
+    for (int l = 0; l < 4; l++) {
+        int fail0 = failures;
+        uint8_t cmac[32];
+        unhex(PROOF_VECTORS[0].cmac, cmac, 32);
+        uint32_t bound = ht_front(&p, 1300000 + (uint32_t)l * 100000, l != 3), frames = 20;
+        if (l == 0 || l == 3) {
+            uint32_t last = l == 3 ? 450 : 320;   /* l=3: 3.6 s, past the retry challenge's 1.5 s + 3 s */
+            if (l == 0) {
+                memset(clip, 0, 40000);
+                CHECK(mg_queue_append(&og_queue, mg_data_type_audio_sbc, 1, clip, 40000));
+                CHECK(mg_proto_held_turn_queueable(&p));
+            }
+            for (; frames < last; frames++) {
+                if (l == 3 && frames == 62) {
+                    og_challenge(&p);   /* the retry, 1.5 s after the first, the turn recording */
+                }
+                cs_frame(f, frames);
+                if (!mg_proto_send_data(&p, f, 60)) {
+                    break;
+                }
+                now += 8;
+            }
+            CHECK(frames == last && p.live && mg_proto_held_turn(&p) && !mg_proto_held_turn_queueable(&p) &&
+                  p.capq.proof_stale == 1 && p.capq.proof_stale_bytes == 6 * 60 && !p.capq.stale_armed &&
+                  mg_proto_capture_held(&p) == last * 60);
+            og_end(&p);
+            now += 100;
+            og_prove(&p, true);
+            write_hex(&p, MG_CH_CONTROL, "41 02 01");
+            mg_proto_capture_pump(&p);
+        } else {
+            uint32_t ended = now;
+            og_end(&p);
+            now = bound;
+            mg_proto_capture_pump(&p);
+            CHECK(p.capq.proof_stale == 1 && p.capq.proof_stale_bytes == 6 * 60 && !p.capq.stale_armed &&
+                  mg_proto_capture_held(&p) == 20 * 60);
+            now = bound + 100;
+            proof_write(&p, mg_token_proof_confirm, cmac, 32);
+            write_hex(&p, MG_CH_CONTROL, "41 08 00");   /* the clip queue off (proven: taken) */
+            CHECK(og_result_at(true) >= 0 && !p.settings.queue_enabled && !mg_proto_held_turn_queueable(&p));
+            now = l == 1 ? bound + 200 : ended + MG_OUTPUT_STALE_MS - 1;
+            mg_proto_capture_pump(&p);
+            CHECK(mg_proto_held_turn(&p) && p.capq.proof_stale == 1 && mg_proto_held_turn_bytes(&p) == 20 * 60);
+            if (l == 2) {
+                now = ended + MG_OUTPUT_STALE_MS;
+                mg_proto_capture_pump(&p);
+                CHECK(!mg_proto_held_turn(&p) && !mg_proto_capture_pending(&p) && p.capq.proof_stale == 2 &&
+                      p.capq.proof_stale_bytes == 26 * 60);
+                CHECK(mg_proto_take_output_note(&p, &bytes) == MG_OUT_NOTE_STALE && bytes == 20 * 60);
+                frames = 0;
+            }
+            write_hex(&p, MG_CH_CONTROL, "41 02 01");
+            mg_proto_capture_pump(&p);
+        }
+        if (frames) {
+            char want[64];
+            snprintf(want, sizeof(want), "D@0 U@%u S@%u", (unsigned)frames * 60, (unsigned)frames * 60);
+            CHECK(!mg_proto_held_turn(&p) && cs_frames_are(0, frames) && !strcmp(cs_marks(0), want) &&
+                  !mg_proto_capture_pending(&p) && p.capq.proof_stale == 1);
+        } else {
+            CHECK(cs_rx_len == 0 && !strcmp(cs_marks(0), ""));
+        }
+        if (failures != fail0) {
+            fprintf(stderr, "  (l=%d) rx %zu, marks: %s; proof_stale %u (%u bytes); held turn %d live %d\n", l,
+                    cs_rx_len, cs_marks(0), (unsigned)p.capq.proof_stale, (unsigned)p.capq.proof_stale_bytes,
+                    mg_proto_held_turn(&p), p.live);
+        }
+        mg_proto_disconnect(&p);
+    }
+    printf("held turn, the earlier capture discarded at its bound: its bound spent, the turn bound only by its own "
+           "end: recording on as the clip queue stops fitting, or with none past a retry challenge's bound, then live "
+           "whole; ended, the queue turned off: live at push-to-talk on, or discarded and counted once at its own "
+           "bound\n");
+
+    /* (m) A token proof challenge between the held turn's begin and its capture's (the press's first 250 ms, after its
+     * button_down, before live_begin_fmt), no clip queue (as on a board with none): the turn isn't over, so the
+     * challenge gives it no bound of its own. It records on, whole, 3.5 s past the challenge, and its own bound starts
+     * at its end. m=0: the client never gets ready: kept 1 ms before that bound, discarded and counted once at it, and
+     * nothing of it after a later proof. m=1: the client proven and ready after the recording: live whole. */
+    for (int m = 0; m < 2; m++) {
+        int fail0 = failures;
+        uint8_t cmac[32];
+        unhex(PROOF_VECTORS[0].cmac, cmac, 32);
+        ht_setup(&p, false);
+        mg_proto_subscribe(&p, MG_CH_CONTROL, true);   /* the burst: subscribed, no proof, push-to-talk off */
+        mg_proto_subscribe(&p, MG_CH_DATA, true);
+        now = 1800000 + (uint32_t)m * 100000;
+        CHECK(mg_proto_held_turn_begin(&p, 1700000000000ull) && mg_proto_gesture(&p, mg_gesture_button_down));
+        now += 100;
+        og_challenge(&p);   /* the press not a turn yet */
+        uint32_t challenged = now;
+        CHECK(mg_proto_held_turn(&p) && !p.capq.ht_stale_armed && !p.capq.stale_armed);
+        now += 150;
+        mg_audio_format_t sbc;
+        CHECK(mg_codec_format(mg_data_type_audio_sbc, &sbc) && mg_proto_live_begin_fmt(&p, &sbc));
+        uint32_t frames = 0;
+        for (; frames < 440; frames++) {   /* 3.52 s */
+            cs_frame(f, frames);
+            if (!mg_proto_send_data(&p, f, 60)) {
+                break;
+            }
+            now += 8;
+            mg_proto_capture_pump(&p);   /* the worker's rounds */
+        }
+        CHECK(frames == 440 && (int32_t)(now - (challenged + MG_OUTPUT_STALE_MS)) > 0 && p.live &&
+              mg_proto_held_turn(&p) && !mg_proto_held_turn_queueable(&p) && !p.capq.ht_stale_armed &&
+              !mg_proto_held_turn_stale_due(&p, now) && p.capq.proof_stale == 0 &&
+              mg_proto_held_turn_bytes(&p) == 440 * 60);
+        uint32_t ended = now;
+        og_end(&p);
+        CHECK(mg_proto_held_turn(&p) && p.capq.ht_stale_armed && p.capq.ht_stale_at == ended + MG_OUTPUT_STALE_MS);
+        if (m == 0) {
+            now = ended + MG_OUTPUT_STALE_MS - 1;
+            mg_proto_capture_pump(&p);
+            CHECK(mg_proto_held_turn(&p) && p.capq.proof_stale == 0 && !mg_proto_held_turn_stale_due(&p, now) &&
+                  mg_proto_held_turn_stale_due(&p, now + 1));
+            now++;
+            mg_proto_capture_pump(&p);
+            CHECK(!mg_proto_held_turn(&p) && !mg_proto_capture_pending(&p) && p.capq.proof_stale == 1 &&
+                  p.capq.proof_stale_bytes == 440 * 60);
+            CHECK(mg_proto_take_output_note(&p, &bytes) == MG_OUT_NOTE_STALE && bytes == 440 * 60);
+            now += 1000;
+            og_prove(&p, true);
+            write_hex(&p, MG_CH_CONTROL, "41 02 01");
+            mg_proto_capture_pump(&p);
+            CHECK(og_result_at(true) >= 0 && cs_rx_len == 0 && !strcmp(cs_marks(0), "") && p.capq.proof_stale == 1);
+        } else {
+            now += 100;
+            proof_write(&p, mg_token_proof_confirm, cmac, 32);   /* the challenge's confirm */
+            write_hex(&p, MG_CH_CONTROL, "41 02 01");            /* push-to-talk on: ready */
+            mg_proto_capture_pump(&p);
+            CHECK(og_result_at(true) >= 0 && !mg_proto_held_turn(&p) && cs_frames_are(0, 440) &&
+                  !strcmp(cs_marks(0), "D@0 U@26400 S@26400") && !mg_proto_capture_pending(&p) &&
+                  p.capq.proof_stale == 0);
+        }
+        if (failures != fail0) {
+            fprintf(stderr,
+                    "  (m=%d) %u frames taken; rx %zu, marks: %s; proof_stale %u (%u bytes); held turn %d live %d\n", m,
+                    (unsigned)frames, cs_rx_len, cs_marks(0), (unsigned)p.capq.proof_stale,
+                    (unsigned)p.capq.proof_stale_bytes, mg_proto_held_turn(&p), p.live);
+        }
+        mg_proto_disconnect(&p);
+    }
+    printf("held turn, a challenge before its capture began, no clip queue: no bound for it while it records (3.5 s, "
+           "whole); its own from its end: kept 1 ms before it, discarded and counted once at it, or live whole once "
+           "the client is ready\n");
     if (!failures) printf("PASS held live turn\n");
 }
 
@@ -9333,6 +10043,7 @@ int main(int argc, char **argv)
     test_live_call();
     test_reply_stream();
     test_own_sound_in_call();
+    test_sound_yield_ends_with_the_reply();
     test_barge_pause();
     test_subtitles();
     test_replies_keep_order_behind_kept_answers();
@@ -9359,6 +10070,7 @@ int main(int argc, char **argv)
     test_lc3_fits_link();
 #endif
     test_held_turn();
+    test_ptt_off_hook();
     test_cmdq_worker_only();
     test_mute_discards_held();
     if (failures) {

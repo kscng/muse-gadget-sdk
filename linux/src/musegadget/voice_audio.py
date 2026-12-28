@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import queue
 import struct
 import sys
@@ -25,10 +26,36 @@ import threading
 import wave
 from collections import deque
 from contextlib import ExitStack
+from numbers import Real
 from operator import mul
 from pathlib import Path
 
-from musegadget.voice_call import FRAME_BYTES, FRAME_SAMPLES, SAMPLE_RATE
+from musegadget.voice_call import FRAME_BYTES, FRAME_SAMPLES, MAX_PLAYBACK_BYTES, SAMPLE_RATE
+
+# What LiveAudio queues for its sound device before write() refuses more, unless
+# MUSEGADGET_PLAYBACK_QUEUE_FRAMES says otherwise (below).
+PLAYBACK_QUEUE_BYTES = 8 * FRAME_BYTES
+
+
+class _WavHeader:
+    """Remember the data size while wave parses the header, even on a pipe."""
+
+    def __init__(self, stream):
+        self.seek = stream.seek
+        self.tell = stream.tell
+        self._read = stream.read
+        self._tail = b""
+
+    def read(self, size=-1):
+        data = self._read(size)
+        self._tail = (self._tail + data)[-4:]
+        return data
+
+    def finish(self) -> int:
+        # wave.open stops just before the first sample. The last four bytes
+        # are the data size, including the low bit lost by getnframes().
+        self.read = self._read  # Pass audio straight through after the header.
+        return int.from_bytes(self._tail, "little")
 
 
 class WavAudio:
@@ -39,10 +66,13 @@ class WavAudio:
             raise ValueError("input and output WAV paths must differ")
         self._files = ExitStack()
         try:
-            self._input = self._files.enter_context(wave.open(str(input_path), "rb"))
+            input_stream = self._files.enter_context(input_file.open("rb"))
+            header = _WavHeader(input_stream)
+            self._input = self._files.enter_context(wave.open(header, "rb"))
             if (self._input.getnchannels(), self._input.getsampwidth(),
                     self._input.getframerate(), self._input.getcomptype()) != (1, 2, SAMPLE_RATE, "NONE"):
                 raise ValueError("input WAV must be uncompressed PCM16LE mono 24 kHz")
+            self._unknown_length = header.finish() in (0xFFFFFFFF, 0x7FFFFFFF)
             self._output = self._files.enter_context(wave.open(str(output_path), "wb"))
             self._output.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
         except BaseException:
@@ -51,9 +81,21 @@ class WavAudio:
 
     async def frames(self):
         while True:
-            data = self._input.readframes(FRAME_SAMPLES)
-            if not data:
+            if self._unknown_length:
+                data = self._input.readframes(FRAME_SAMPLES)
+                if not data:
+                    return
+                if len(data) % 2:
+                    raise ValueError("truncated input WAV")
+                yield data
+                continue
+            remaining = self._input.getnframes() - self._input.tell()
+            if not remaining:
                 return
+            count = min(FRAME_SAMPLES, remaining)
+            data = self._input.readframes(count)
+            if len(data) != count * 2:  # PCM16 mono
+                raise ValueError("truncated input WAV")
             yield data
 
     def write(self, pcm: bytes) -> None:
@@ -107,6 +149,65 @@ def _choose_playback_rate(sounddevice):
             continue
         return rate
     return None
+
+
+# Defaults suit a desktop or Raspberry Pi. Slower ARM boards that resample
+# through PipeWire (for example postmarketOS on an Echo Dot) drain audio in
+# uneven bursts: raise these to avoid output underflows and
+# "audio device playback queue full".
+#   MUSEGADGET_PA_LATENCY             PortAudio stream latency in seconds,
+#                                     0.001 to 1 (e.g. 0.2); unset keeps
+#                                     PortAudio's default.
+#   MUSEGADGET_PLAYBACK_QUEUE_FRAMES  playback queue cap in 40 ms frames, 8
+#                                     (the default) to 125 (the call's 5 s
+#                                     playback bound).
+# A value outside its range, or not a number, keeps the default. Whatever
+# latency PortAudio gives the streams, voice and video calls wait for it
+# (output_latency, and input_latency for the microphone).
+LATENCY_ENV = "MUSEGADGET_PA_LATENCY"
+QUEUE_FRAMES_ENV = "MUSEGADGET_PLAYBACK_QUEUE_FRAMES"
+MAX_STREAM_LATENCY = 1.0
+
+
+def _env_number(name, kind, default, minimum, maximum):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = kind(raw)
+    except ValueError:
+        return default
+    # The range check alone also refuses nan and inf, and never turns a huge
+    # int into a float (math.isfinite() raises OverflowError on one).
+    return value if minimum <= value <= maximum else default
+
+
+def _stream_latency():
+    return _env_number(LATENCY_ENV, float, None, 0.001, MAX_STREAM_LATENCY)
+
+
+def _playback_queue_bytes():
+    frames = _env_number(QUEUE_FRAMES_ENV, int, PLAYBACK_QUEUE_BYTES // FRAME_BYTES,
+                         PLAYBACK_QUEUE_BYTES // FRAME_BYTES, MAX_PLAYBACK_BYTES // FRAME_BYTES)
+    return frames * FRAME_BYTES
+
+
+def _reported_latency(stream, half):
+    """The stream's latency in seconds as PortAudio reports it, for its input
+    (``half`` 0: how long after the microphone heard it a capture reaches the
+    callback) or its output (1: how long the speaker plays audio after the
+    callback took it). sounddevice's latency is (input, output) for a duplex
+    stream; 0.0 when it reports nothing usable."""
+    latency = getattr(stream, "latency", None)
+    if isinstance(latency, tuple) and len(latency) == 2:
+        latency = latency[half]
+    if not isinstance(latency, Real) or isinstance(latency, bool):
+        return 0.0
+    try:
+        latency = float(latency)
+    except OverflowError:
+        return 0.0
+    return latency if 0 < latency < math.inf else 0.0
 
 
 def _lowpass_taps(count, cutoff):
@@ -176,6 +277,13 @@ class LiveAudio:
     capture and playback use separate streams at their probed rates, with
     FIR decimation on 48 kHz capture and linear interpolation on 48 kHz
     playback. frames() and write() always speak 24 kHz.
+
+    queue_bytes is what write() queues before it refuses more, and
+    output_latency how long the speaker still plays audio once it has left
+    queued_bytes (PortAudio's own buffer): VoiceCall fills the one and waits
+    out the other. input_latency is how long after the microphone heard it a
+    capture reaches frames(), so the speaker's echo keeps arriving that long
+    after it stops: the half-duplex mic gate waits that out too.
     """
 
     def __init__(self) -> None:
@@ -188,6 +296,8 @@ class LiveAudio:
         self._capture = queue.Queue(maxsize=8)
         self._playback = deque()
         self._playback_bytes = 0
+        self.queue_bytes = _playback_queue_bytes()
+        self.output_latency = self.input_latency = 0.0
         self._playback_lock = threading.Lock()
         capture_rate = _choose_capture_rate(sounddevice)
         if capture_rate is None:
@@ -207,28 +317,32 @@ class LiveAudio:
         self._interpolate = playback_rate != SAMPLE_RATE
         self._upsample_previous = 0
         self._streams = ExitStack()
+        seconds = _stream_latency()
+        latency = {} if seconds is None else {"latency": seconds}
         try:
             if capture_rate == SAMPLE_RATE and playback_rate == SAMPLE_RATE:
                 self._input_stream = sounddevice.RawStream(
                     samplerate=SAMPLE_RATE, blocksize=FRAME_SAMPLES, channels=1,
-                    dtype="int16", callback=self._callback,
+                    dtype="int16", callback=self._callback, **latency,
                 )
                 self._streams.callback(self._input_stream.close)
                 self._output_stream = self._input_stream
             else:
                 self._input_stream = sounddevice.RawInputStream(
                     samplerate=capture_rate, blocksize=FRAME_SAMPLES * capture_rate // SAMPLE_RATE, channels=1,
-                    dtype="int16", callback=self._capture_callback,
+                    dtype="int16", callback=self._capture_callback, **latency,
                 )
                 self._streams.callback(self._input_stream.close)
                 self._output_stream = sounddevice.RawOutputStream(
                     samplerate=playback_rate, blocksize=FRAME_SAMPLES * playback_rate // SAMPLE_RATE, channels=1,
-                    dtype="int16", callback=self._playback_callback,
+                    dtype="int16", callback=self._playback_callback, **latency,
                 )
                 self._streams.callback(self._output_stream.close)
             self._input_stream.start()
             if self._output_stream is not self._input_stream:
                 self._output_stream.start()
+            self.output_latency = _reported_latency(self._output_stream, 1)
+            self.input_latency = _reported_latency(self._input_stream, 0)
         except BaseException:
             self._streams.close()
             raise
@@ -306,6 +420,14 @@ class LiveAudio:
             except queue.Empty:
                 await asyncio.sleep(0.01)
 
+    @property
+    def queued_bytes(self) -> int:
+        """The bytes awaiting the device callback now, as write() returns them."""
+        if not self._output_stream.active:
+            raise OSError("audio device stopped")
+        with self._playback_lock:
+            return self._playback_bytes
+
     def write(self, pcm: bytes) -> int:
         """Queue PCM and return the number of bytes awaiting the device callback."""
         if not pcm or len(pcm) > FRAME_BYTES or len(pcm) % 2:
@@ -313,7 +435,7 @@ class LiveAudio:
         if not self._output_stream.active:
             raise OSError("audio device stopped")
         with self._playback_lock:
-            if self._playback_bytes + len(pcm) > 8 * FRAME_BYTES:
+            if self._playback_bytes + len(pcm) > self.queue_bytes:
                 raise OSError("audio device playback queue full")
             self._playback.append(pcm)
             self._playback_bytes += len(pcm)

@@ -179,3 +179,22 @@ def test_a_proxy_without_a_port_is_offline_without_connecting(monkeypatch, conne
 ])
 def test_proxy_display_never_shows_credentials(url, shown):
     assert network.proxy_display(url) == shown
+
+
+@pytest.mark.parametrize("url", [
+    "http://user:secret@[2001:db8::1:3128",
+    "http://user:secret@[not-an-ip]:3128",
+])
+def test_malformed_proxy_url_is_offline_and_diagnostic_is_safe(monkeypatch, connections, url):
+    from musegadget import doctor
+
+    monkeypatch.setenv("https_proxy", url)
+    assert network.proxy_supported(network.api_proxy()) is False
+    assert network.is_online(timeout=1) is False
+    assert network.proxy_display(url) == "(invalid URL)"
+    result = doctor.check_network()
+    assert result["status"] == "FAIL"
+    assert "invalid URL" in result["detail"]
+    assert "secret" not in doctor.format_check(result)
+    assert "user" not in result["detail"]
+    assert connections == []

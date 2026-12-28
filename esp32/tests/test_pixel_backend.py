@@ -20,6 +20,9 @@ from host_sanitizers import sanitizer_flags  # noqa: E402
 from test_pixel_art import pack_bytes
 from pixel_test_sanitizers import ASAN_OPTIONS
 from test_muse_ptt_ui import LINK_GC
+from avatar_pixel import compile_actions  # noqa: E402
+from avatar_pixel.tests.fixtures import encode  # noqa: E402
+from PIL import Image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MUSE = ROOT / 'components/muse'
@@ -68,6 +71,7 @@ int64_t esp_timer_get_time(void);
 void vTaskDelay(unsigned ticks);
 void vTaskDeleteWithCaps(TaskHandle_t task);
 void vTaskDelete(TaskHandle_t task);
+bool secure_random(void *p,size_t n);
 #define tskNO_AFFINITY 0x7fffffff
 int xTaskCreatePinnedToCore(void (*fn)(void *),const char *name,unsigned stack,void *arg,unsigned priority,TaskHandle_t *task,int core);
 int xTaskCreateWithCaps(void (*fn)(void *),const char *name,unsigned stack,void *arg,unsigned priority,TaskHandle_t *task,unsigned caps);
@@ -75,15 +79,19 @@ bool config_is_provisioned(void);
 bool config_setup_complete(void);
 bool config_setup_complete_or_unreadable(void);
 typedef enum {CONFIG_KEY_LOOKUP_ERROR=-1,CONFIG_KEY_NOT_FOUND=0,CONFIG_KEY_FOUND=1} config_key_lookup_t;
+#define CONFIG_PIXEL_PAIR_ID_KEY "pixel_pair_id"
 config_key_lookup_t config_key_lookup(const char *key);
 bool config_get_str(const char *key,char *out,size_t cap);
 bool config_set_str(const char *key,const char *value);
-void muse_settings_hatch_host(char *out);
-void muse_settings_hatch_vm(char *out);
-void muse_settings_hatch_token(char *out);
+void muse_settings_server_host(char *out);
+void muse_settings_vm_id(char *out);
+void muse_settings_device_token(char *out);
 void muse_settings_set_wifi_on(bool on);
 muse_mode_t muse_state_mode(float *t);
 bool muse_voice_in_call(void);
+bool muse_avatar_motion_frees(size_t need);
+bool muse_avatar_motion_yield(bool yield);
+bool muse_avatar_motion_drop_frame(void);
 void muse_state_set_asleep(bool on);
 void muse_state_poke(void);
 #define MBEDTLS_MD_SHA256 1
@@ -97,6 +105,7 @@ int mbedtls_md_update(mbedtls_md_context_t *md,const uint8_t *data,size_t size);
 int mbedtls_md_finish(mbedtls_md_context_t *md,uint8_t out[32]);
 int mbedtls_base64_encode(unsigned char *out,size_t cap,size_t *n,const uint8_t *input,size_t size);
 int mbedtls_base64_decode(uint8_t *out,size_t cap,size_t *n,const uint8_t *input,size_t size);
+static inline void mbedtls_platform_zeroize(void *p,size_t n) {volatile unsigned char *q=(volatile unsigned char *)p;while(n--)*q++=0;}
 size_t test_fread(void *p,size_t size,size_t n,FILE *f);
 int test_ferror(FILE *f);
 int test_fsync(int fd);
@@ -208,11 +217,30 @@ void heap_caps_free(void *p) {
     free(p);
 }
 size_t heap_caps_get_free_size(unsigned caps) {(void)caps;return 16*1024*1024;}
+/* A clip playing (muse_avatar_motion): whether stepping aside makes the room asked for, and its steps. */
+static atomic_bool motion_frees;static atomic_int motion_asides,motion_held;static atomic_size_t motion_need;
+bool muse_avatar_motion_frees(size_t need) {assert(need>1024*1024);atomic_store(&motion_need,need);return atomic_load(&motion_frees);}
+bool muse_avatar_motion_yield(bool yield) {
+    if(yield) {atomic_fetch_add(&motion_asides,1);atomic_fetch_add(&motion_held,1);} else assert(atomic_fetch_sub(&motion_held,1)>0);
+    return true;
+}
+bool muse_avatar_motion_drop_frame(void) {assert(atomic_load(&motion_held)>0);return false;}
 int64_t esp_timer_get_time(void) {return atomic_load(&clock_us);}
-static atomic_int slow_delays;   /* a delay also takes this many us of real time (a wait another thread can end) */
+/* Held delays: a delay on a thread that set held_delays_here waits, while hold_delays() is on, until
+ * release_delays(); held_delays counts them. A wait that polls with delays (a Forget's for an export) then lasts as
+ * long as the case says, whatever real time the other threads take. */
+static _Thread_local bool held_delays_here;
+static atomic_bool delays_held;static int held_delays;static bool delays_released;
+static void hold_delays(void) {pthread_mutex_lock(&hook_mutex);held_delays=0;delays_released=false;atomic_store(&delays_held,true);pthread_mutex_unlock(&hook_mutex);}
+static void wait_held_delays(int count) {pthread_mutex_lock(&hook_mutex);struct timespec until=deadline();while(held_delays<count)assert(!pthread_cond_timedwait(&hook_cond,&hook_mutex,&until));pthread_mutex_unlock(&hook_mutex);}
+static void release_delays(void) {pthread_mutex_lock(&hook_mutex);delays_released=true;atomic_store(&delays_held,false);pthread_cond_broadcast(&hook_cond);pthread_mutex_unlock(&hook_mutex);}
 void vTaskDelay(unsigned n) {
     assert(!guard_depth);atomic_fetch_add(&clock_us,(int64_t)n*1000);if(one_worker && n>=1000)pthread_exit(NULL);
-    int us=atomic_load(&slow_delays);if(us){struct timespec t={0,us*1000L};nanosleep(&t,NULL);}
+    if(held_delays_here && atomic_load(&delays_held)) {
+        pthread_mutex_lock(&hook_mutex);held_delays++;pthread_cond_broadcast(&hook_cond);struct timespec until=deadline();
+        while(!delays_released)assert(!pthread_cond_timedwait(&hook_cond,&hook_mutex,&until));
+        pthread_mutex_unlock(&hook_mutex);
+    }
     sched_yield();
 }
 void vTaskDeleteWithCaps(TaskHandle_t task) {assert(!task && !guard_depth);}
@@ -242,26 +270,33 @@ bool config_is_provisioned(void) {return atomic_load(&paired);}
 bool config_setup_complete(void) {return atomic_load(&setup);}
 static atomic_bool setup_unreadable;
 bool config_setup_complete_or_unreadable(void) {return atomic_load(&setup) || atomic_load(&setup_unreadable);}
-config_key_lookup_t config_key_lookup(const char *key) {(void)key;return CONFIG_KEY_NOT_FOUND;}
+static atomic_bool pairing_id_present=true,fail_secure_draw;
+config_key_lookup_t config_key_lookup(const char *key) {return !strcmp(key,CONFIG_PIXEL_PAIR_ID_KEY)&&atomic_load(&pairing_id_present)?CONFIG_KEY_FOUND:CONFIG_KEY_NOT_FOUND;}
 static atomic_bool test_offline;
 static atomic_uint test_flag_writes,owner_reads;
 static _Atomic(const char *) connected_vm="";   /* avatar_vm: the VM last connected to */
 static _Atomic(const char *) credential="synthetic-credential";   /* refresh_token: rotates */
+static char pairing_identifier[65]="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static char pixel_pack_source[8]="avatar";
 bool config_get_str(const char *key,char *out,size_t cap) {
     assert(!guard_depth);
     if(!strcmp(key,"refresh_token"))atomic_fetch_add(&owner_reads,1);
-    const char *value=!strcmp(key,"avatar_vm")?atomic_load(&connected_vm):!strcmp(key,"refresh_token")?atomic_load(&credential):!strcmp(key,"node_id")?"synthetic-node":!strcmp(key,"pixel_style")?(atomic_load(&style)?"1":"0"):!strcmp(key,"pix_test_off")?(atomic_load(&test_offline)?"1":"0"):"";
+    const char *value=!strcmp(key,"avatar_vm")?atomic_load(&connected_vm):!strcmp(key,"refresh_token")?atomic_load(&credential):!strcmp(key,"node_id")?"synthetic-node":!strcmp(key,"pixel_style")?(atomic_load(&style)?"1":"0"):!strcmp(key,"pix_pack_src")?pixel_pack_source:!strcmp(key,CONFIG_PIXEL_PAIR_ID_KEY)?pairing_identifier:!strcmp(key,"pix_test_off")?(atomic_load(&test_offline)?"1":"0"):"";
     assert(strlen(value)<cap);strcpy(out,value);return true;
 }
 bool config_set_str(const char *key,const char *value) {
     assert(!guard_depth);
     if(!strcmp(key,"pix_test_off")) {atomic_store(&test_offline,value[0]=='1');atomic_fetch_add(&test_flag_writes,1);return true;}
-    assert(!strcmp(key,"pixel_style"));atomic_fetch_add(&config_writes,1);atomic_store(&style,value[0]=='1');return true;
+    if(!strcmp(key,"pixel_style")) {atomic_fetch_add(&config_writes,1);atomic_store(&style,value[0]=='1');return true;}
+    if(!strcmp(key,"pix_pack_src")) {assert(strlen(value)<sizeof(pixel_pack_source));strcpy(pixel_pack_source,value);return true;}
+    if(!strcmp(key,CONFIG_PIXEL_PAIR_ID_KEY)) {assert(strlen(value)<sizeof(pairing_identifier));strcpy(pairing_identifier,value);atomic_store(&pairing_id_present,true);return true;}
+    assert(!"unexpected config key");return false;
 }
-void muse_settings_hatch_host(char *out) {strcpy(out,"synthetic-host");}
+bool secure_random(void *p,size_t n) {if(atomic_load(&fail_secure_draw)) {memset(p,0,n);return false;}memset(p,0x42,n);return true;}
+void muse_settings_server_host(char *out) {strcpy(out,"synthetic-host");}
 static char hand_set_vm[32];   /* the Muse VM set by hand (Settings or the console) */
-void muse_settings_hatch_vm(char *out) {strcpy(out,hand_set_vm);}
-void muse_settings_hatch_token(char *out) {out[0]=0;}
+void muse_settings_vm_id(char *out) {strcpy(out,hand_set_vm);}
+void muse_settings_device_token(char *out) {out[0]=0;}
 void muse_settings_set_wifi_on(bool on) {assert(!guard_depth);atomic_store(&wifi_on,on);atomic_fetch_add(&wifi_sets,1);}
 muse_mode_t muse_state_mode(float *t) {(void)t;return MUSE_MODE_IDLE;}
 static atomic_bool in_call;
@@ -341,10 +376,11 @@ static void face_kick(void) {atomic_fetch_add(&face_kicks,1);}   /* the worker's
 static const char *TAG="mg.face";
 #include "face_forget.c"
 static atomic_int forget_result=-1;   /* -1: Forget hasn't returned; else its answer */
-static void *forget_job(void *p) {(void)p;atomic_store(&forget_result,mg_face_forget("face.erase")?1:0);return NULL;}
+static void *forget_job(void *p) {(void)p;held_delays_here=true;atomic_store(&forget_result,mg_face_forget("face.erase")?1:0);return NULL;}
 #endif
 static void read_asset(const char *path,uint8_t **out,size_t *size) {FILE *f=fopen(path,"rb");assert(f && !fseek(f,0,SEEK_END));long n=ftell(f);assert(n>64 && n<65536);rewind(f);*out=malloc((size_t)n);assert(*out && fread(*out,1,(size_t)n,f)==(size_t)n);fclose(f);*size=(size_t)n;}
 static void disk_is(const uint8_t *wanted) {FILE *f=fopen(PIXEL_FILE,"rb");assert(f);uint8_t header[48];assert(fread(header,1,48,f)==48);uint8_t *b=malloc(asset_size);assert(b && fread(b,1,asset_size,f)==asset_size && fgetc(f)==EOF);assert(!memcmp(b,wanted,asset_size));free(b);fclose(f);}
+static void local_disk_is(const uint8_t *wanted) {FILE *f=fopen(PIXEL_LOCAL_FILE,"rb");assert(f);uint8_t header[48];assert(fread(header,1,48,f)==48);uint8_t *b=malloc(asset_size);assert(b && fread(b,1,asset_size,f)==asset_size && fgetc(f)==EOF);assert(!memcmp(b,wanted,asset_size));free(b);fclose(f);}
 static void live_is(const uint8_t *wanted) {const muse_pixel_avatar_t *p=muse_pixel_avatar_acquire();assert(p && p->pack.size==asset_size && !memcmp(p->pack.data,wanted,asset_size));muse_pixel_avatar_release(p);}
 static void upload(const uint8_t *bytes) {
     char key[65],command[900];for(unsigned i=0;i<32;i++)snprintf(key+2*i,3,"%02x",bytes[24+i]);
@@ -354,6 +390,15 @@ static void upload(const uint8_t *bytes) {
         assert(muse_pixel_avatar_console(command) && s_upload_offset==at+len);
     }
 }
+static void upload_local(const uint8_t *bytes) {
+    char key[65],command[900];for(unsigned i=0;i<32;i++)snprintf(key+2*i,3,"%02x",bytes[24+i]);
+    snprintf(command,sizeof(command),"pixel.local.begin=%u,%s",(unsigned)asset_size,key);assert(muse_pixel_avatar_console(command) && s_upload && s_upload_size==asset_size);
+    for(size_t at=0;at<asset_size;at+=256) {size_t len=asset_size-at;if(len>256)len=256;unsigned char encoded[345];size_t n;
+        assert(!mbedtls_base64_encode(encoded,sizeof(encoded),&n,bytes+at,len));snprintf(command,sizeof(command),"pixel.chunk=%u:%s",(unsigned)at,encoded);
+        assert(muse_pixel_avatar_console(command) && s_upload_offset==at+len);
+    }
+}
+static void rebind_local(uint8_t *bytes,const uint8_t key[32]) {memcpy(bytes+24,key,32);put32(bytes+60,muse_pixel_pack_crc(bytes,60));}
 static void seed(void) {muse_pixel_avatar_start();muse_pixel_avatar_identity(key_a);worker_state_t state={1,0};worker_step(&state);upload(asset_a);assert(commit());live_is(asset_a);disk_is(asset_a);}
 static void drop_and_select(void) {assert(muse_pixel_avatar_console("pixel.off"));assert(!muse_pixel_avatar_acquire());assert(muse_pixel_avatar_console("pixel.on"));assert(!s_model);}
 struct job {worker_state_t state;bool ok;atomic_bool done;};
@@ -374,7 +419,83 @@ int main(int argc,char **argv) {
     assert(argc==4);const char *which=argv[1];size_t b_size;
     read_asset(argv[2],&asset_a,&asset_size);read_asset(argv[3],&asset_b,&b_size);assert(b_size==asset_size);
     memcpy(key_a,asset_a+24,32);memcpy(key_b,key_a,32);key_b[0]^=1;
-    if(!strcmp(which,"offline") || !strcmp(which,"start_retry")) {
+    if(!strcmp(which,"local_pairing")) {
+        uint8_t owner[32];unsigned reads=atomic_load(&owner_reads);worker_state_t state={1,0};
+        atomic_store(&pairing_id_present,false);atomic_store(&fail_secure_draw,true);
+        assert(pairing_key_read(owner)==OWNER_UNAVAILABLE && !atomic_load(&pairing_id_present));
+        atomic_store(&fail_secure_draw,false);
+        assert(pairing_key_read(owner)==OWNER_VALID && atomic_load(&pairing_id_present));
+        atomic_store(&personal,false);atomic_store(&style,false);muse_pixel_avatar_identity_unavailable();muse_pixel_avatar_start();
+        assert(muse_pixel_avatar_select_local_source(true) && !atomic_load(&style));   /* the source alone: the style as it was */
+        assert(muse_pixel_avatar_set_enabled(true) && atomic_load(&style) && atomic_load(&s_selected));   /* Settings' Local choice */
+        assert(muse_pixel_avatar_console("pixel.local.assets") && strstr(last_control,"@pixel_local_assets "));
+        assert(pairing_key_read(owner)==OWNER_VALID && atomic_load(&owner_reads)==reads);
+        uint8_t *local=malloc(asset_size),*bad=malloc(asset_size);assert(local && bad);
+        memcpy(local,asset_a,asset_size);rebind_local(local,owner);upload_local(local);assert(commit());live_is(local);local_disk_is(local);
+        memcpy(bad,asset_b,asset_size);rebind_local(bad,owner);bad[64]^=1;upload_local(bad);assert(!commit());local_disk_is(local);live_is(local);
+        atomic_store(&credential,"rotated-synthetic-credential");muse_pixel_avatar_journal_changed();worker_step(&state);
+        live_is(local);local_disk_is(local);assert(atomic_load(&owner_reads)==reads);
+        portENTER_CRITICAL(&s_guard);model_t *old=replace_locked(NULL);s_have_local_owner=false;s_local_owner_known=false;portEXIT_CRITICAL(&s_guard);
+        release_model(old);muse_pixel_avatar_start();worker_step(&state);worker_step(&state);live_is(local);assert(!strcmp(pixel_pack_source,"local"));
+        strcpy(pairing_identifier,"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+        muse_pixel_avatar_invalidate();worker_step(&state);worker_step(&state);assert(!muse_pixel_avatar_acquire());assert(access(PIXEL_LOCAL_FILE,F_OK)!=0);
+        assert(atomic_load(&wifi_on) && atomic_load(&owner_reads)==reads);
+        free(local);free(bad);
+    } else if(!strcmp(which,"local_no_enable")) {
+        /* install --source local --no-enable: the source is chosen and the pixel style stays as it was, through a
+         * restart too; pixel.off with the local source holds through a restart. */
+        muse_pixel_avatar_start();assert(muse_pixel_avatar_console("pixel.off"));
+        assert(muse_pixel_avatar_console("pixel.source=local") && !strcmp(last_control,"@pixel_source ok\n"));
+        assert(!strcmp(pixel_pack_source,"local") && !atomic_load(&style) && !atomic_load(&s_selected));
+        muse_pixel_avatar_start();assert(muse_pixel_avatar_local_source() && !atomic_load(&style) && !atomic_load(&s_selected));
+        assert(muse_pixel_avatar_console("pixel.on") && atomic_load(&style) && atomic_load(&s_selected));
+        assert(muse_pixel_avatar_console("pixel.off"));muse_pixel_avatar_start();
+        assert(muse_pixel_avatar_local_source() && !atomic_load(&style) && !atomic_load(&s_selected));
+    } else if(!strcmp(which,"local_clear")) {
+        /* Clear saved avatar with a local pack shown: the shown pack, its file and an install open at the clear go
+         * together, no install starts before the clear is done, and one after it works. */
+        uint8_t owner[32];assert(pairing_key_read(owner)==OWNER_VALID);
+        muse_pixel_avatar_start();assert(muse_pixel_avatar_select_local_source(true) && muse_pixel_avatar_set_enabled(true));
+        assert(muse_pixel_avatar_console("pixel.local.assets"));
+        uint8_t *local=malloc(asset_size);assert(local);memcpy(local,asset_a,asset_size);rebind_local(local,owner);
+        upload_local(local);assert(commit());live_is(local);local_disk_is(local);
+        upload_local(local);   /* an install open when the clear comes */
+        muse_pixel_avatar_clear();assert(!muse_pixel_avatar_acquire());assert(!commit());
+        assert(!begin(asset_size,owner,true));   /* the clear not done yet: no new install */
+        worker_state_t state={1,0};worker_step(&state);
+        assert(!s_clear_pending && !muse_pixel_avatar_acquire() && access(PIXEL_LOCAL_FILE,F_OK)!=0);
+        upload_local(local);assert(commit());live_is(local);local_disk_is(local);
+        free(local);
+#if PIXEL_WORKER_PARKS
+    } else if(!strcmp(which,"local_parks")) {
+        /* A shown local pack on a parking build: the worker parks once it's loaded, after the install and after a
+         * cold boot that reads it from its file. */
+        uint8_t owner[32];assert(pairing_key_read(owner)==OWNER_VALID);
+        strcpy(pixel_pack_source,"local");muse_pixel_avatar_start();assert(atomic_load(&s_running));
+        uint8_t *local=malloc(asset_size);assert(local);memcpy(local,asset_a,asset_size);rebind_local(local,owner);
+        assert(muse_pixel_avatar_console("pixel.local.assets"));upload_local(local);assert(commit());live_is(local);
+        for(int boot=0;boot<2;boot++) {
+            if(boot) {   /* the cold boot: nothing in memory, the pack in its file */
+                portENTER_CRITICAL(&s_guard);model_t *old=replace_locked(NULL);s_have_local_owner=false;s_local_owner_known=false;portEXIT_CRITICAL(&s_guard);
+                release_model(old);muse_pixel_avatar_start();assert(atomic_load(&s_running));
+            }
+            pthread_t t;
+            for(int i=0;i<4 && atomic_load(&s_running);i++) {assert(!pthread_create(&t,NULL,queued_job,NULL));assert(!pthread_join(t,NULL));}
+            live_is(local);assert(!atomic_load(&s_running) && atomic_load(&task_state)==eSuspended);
+            assert(!muse_pixel_avatar_poll() && atomic_load(&task_state)==eDeleted && !atomic_load(&internal_blocks));
+        }
+        free(local);
+#endif
+    } else if(!strcmp(which,"version2_install")) {
+        muse_pixel_avatar_start();muse_pixel_avatar_identity(key_a);
+        worker_state_t state={1,0};worker_step(&state);assert(!s_model);
+        upload(asset_a);assert(commit());live_is(asset_a);disk_is(asset_a);
+        const muse_pixel_avatar_t *installed=muse_pixel_avatar_acquire();
+        assert(installed && installed->pack.format==2 && installed->pack.action_count==2);
+        assert(installed->pack.coverage&(1u<<MUSE_PIXEL_ACTION_IDLE));
+        assert(installed->pack.coverage&(1u<<MUSE_PIXEL_ACTION_SPEAKING));
+        muse_pixel_avatar_release(installed);
+    } else if(!strcmp(which,"offline") || !strcmp(which,"start_retry")) {
         if(!strcmp(which,"start_retry"))atomic_store(&fail_start,1);
         muse_pixel_avatar_start();assert(!s_have_identity);
         if(!strcmp(which,"start_retry")) {
@@ -437,7 +558,7 @@ int main(int argc,char **argv) {
         assert(!pthread_create(&t,NULL,queued_job,NULL));assert(!pthread_join(t,NULL));
         assert(!muse_pixel_avatar_poll() && atomic_load(&task_state)==eDeleted);   /* parked and reaped */
         int made=atomic_load(&tasks_made);
-        assert(begin(asset_size,key_a));
+        assert(begin(asset_size,key_a,false));
         assert(atomic_load(&tasks_made)==made+1 && atomic_load(&s_running));   /* started for the upload */
         assert(!pthread_create(&t,NULL,queued_job,NULL));assert(!pthread_join(t,NULL));
         assert(atomic_load(&s_running) && atomic_load(&task_state)!=eSuspended && s_upload);   /* stays */
@@ -556,7 +677,7 @@ int main(int argc,char **argv) {
         pthread_t t;assert(!pthread_create(&t,NULL,queued_job,NULL));assert(!pthread_join(t,NULL));
         upload(asset_a);assert(commit());live_is(asset_a);
         assert(!pthread_create(&t,NULL,queued_job,NULL));assert(!pthread_join(t,NULL));muse_pixel_avatar_poll();
-        assert(begin(asset_size,key_a) && s_upload && atomic_load(&s_running));
+        assert(begin(asset_size,key_a,false) && s_upload && atomic_load(&s_running));
         atomic_store(&in_call,true);int unm=atomic_load(&unmounts);
         assert(!pthread_create(&t,NULL,queued_job,NULL));assert(!pthread_join(t,NULL));
         assert(!atomic_load(&s_running) && s_upload);   /* parked for the call, the upload still open */
@@ -625,20 +746,21 @@ int main(int argc,char **argv) {
         muse_pixel_avatar_start();muse_pixel_avatar_identity(key_a);worker_state_t state={1,0};worker_step(&state);
         assert(s_have_owner && s_have_identity);
         /* (1) The writer is let go within the wait: Forget is still waiting while the writer is held (recorded
-         * before the release), answers ok after it, and no chunk prints after the erase. */
-        atomic_store(&slow_delays,5000);
+         * before the release), answers ok after it, and no chunk prints after the erase. Forget's wait is held at its
+         * first delay until the writer has ended, so the order, not real time, decides it. */
         atomic_store(&s_exporting,true);arm(H_CHUNK);pthread_t e,f;assert(!pthread_create(&e,NULL,export_job,NULL));wait_hit(H_CHUNK);
-        atomic_store(&forget_result,-1);assert(!pthread_create(&f,NULL,forget_job,NULL));
-        while(have_identity())sched_yield();   /* face.erase revoked the face's key itself (read under its guard) */
+        hold_delays();atomic_store(&forget_result,-1);assert(!pthread_create(&f,NULL,forget_job,NULL));
+        wait_held_delays(1);   /* Forget is waiting for the export, its first 10 ms */
+        assert(!have_identity());   /* face.erase revoked the face's key itself, before it waits (read under its guard) */
         int while_held=atomic_load(&forget_result);
-        unblock();assert(!pthread_join(f,NULL));assert(!pthread_join(e,NULL));atomic_store(&s_exporting,false);
+        unblock();assert(!pthread_join(e,NULL));   /* the writer's print ends, and the export with it */
+        release_delays();assert(!pthread_join(f,NULL));atomic_store(&s_exporting,false);
         assert(while_held==-1 && atomic_load(&forget_result)==1);
         assert(atomic_load(&export_headers)==1 && atomic_load(&export_chunks)==1 && !atomic_load(&export_ends));
         assert(!strcmp(last_control,"@pixel_export_error context_changed\n"));
         assert(atomic_load(&face_erases)==1 && atomic_load(&face_kicks)==1 && !muse_pixel_avatar_acquire());
         /* (2) The writer held past Forget's 1 s: it answers a timeout, never ok, while the writer is still held, and
          * the held chunk is the export's last. */
-        atomic_store(&slow_delays,0);
         muse_pixel_avatar_identity(key_a);worker_step(&state);assert(s_have_identity);
         atomic_store(&s_exporting,true);arm(H_CHUNK);assert(!pthread_create(&e,NULL,export_job,NULL));wait_hit(H_CHUNK);
         atomic_store(&forget_result,-1);assert(!pthread_create(&f,NULL,forget_job,NULL));assert(!pthread_join(f,NULL));
@@ -687,12 +809,12 @@ int main(int argc,char **argv) {
         } else if(!strcmp(which,"clear_preaccept")) {
             upload(asset_b);arm(H_FSYNC);struct job c={{1,0},false,false};pthread_t t;assert(!pthread_create(&t,NULL,commit_job,&c));wait_hit(H_FSYNC);
             muse_pixel_avatar_clear();muse_pixel_avatar_identity(key_a);assert(s_clear_pending && !muse_pixel_avatar_acquire());unblock();
-            assert(!pthread_join(t,NULL) && !c.ok);assert(!begin(asset_size,key_a));disk_is(asset_a);worker_state_t state={1,0};worker_step(&state);assert(!s_clear_pending && access(PIXEL_FILE,F_OK)!=0);
+            assert(!pthread_join(t,NULL) && !c.ok);assert(!begin(asset_size,key_a,false));disk_is(asset_a);worker_state_t state={1,0};worker_step(&state);assert(!s_clear_pending && access(PIXEL_FILE,F_OK)!=0);
         } else if(!strcmp(which,"double_clear")) {
             muse_pixel_avatar_clear();arm(H_UNLINK);struct job w={{1,0},false,false};pthread_t t;
             assert(!pthread_create(&t,NULL,worker_job,&w));wait_hit(H_UNLINK);
             muse_pixel_avatar_clear();muse_pixel_avatar_identity(key_a);unblock();assert(!pthread_join(t,NULL));
-            assert(s_clear_pending && (atomic_load(&s_jobs)&JOB_CLEAR));assert(!begin(asset_size,key_a));
+            assert(s_clear_pending && (atomic_load(&s_jobs)&JOB_CLEAR));assert(!begin(asset_size,key_a,false));
             worker_state_t state={1,0};worker_step(&state);assert(!s_clear_pending && !(atomic_load(&s_jobs)&JOB_CLEAR));
             upload(asset_b);assert(commit());worker_step(&state);disk_is(asset_b);live_is(asset_b);
         } else if(!strcmp(which,"read_fence")) {
@@ -717,10 +839,23 @@ int main(int argc,char **argv) {
         } else if(!strcmp(which,"source_roundtrip")) {
             upload(asset_b);atomic_store(&personal,false);muse_pixel_avatar_source_changed();assert(!muse_pixel_avatar_acquire());atomic_store(&personal,true);muse_pixel_avatar_source_changed();assert(!commit());disk_is(asset_a);
             worker_state_t state={1,0};worker_step(&state);live_is(asset_a);
+        } else if(!strcmp(which,"clip_steps_aside")) {
+            /* A clip playing holds the room a pack upload or load keeps free: it steps aside for each, once,
+             * only when that makes the room, and comes back after. */
+            atomic_store(&motion_frees,true);
+            upload(asset_b);assert(atomic_load(&motion_asides)==1 && !atomic_load(&motion_held));
+            assert(atomic_load(&motion_need)==asset_size+RESERVE+1);   /* room for this upload, not the largest */
+            assert(commit());live_is(asset_b);
+            drop_and_select();worker_state_t state={1,0};worker_step(&state);live_is(asset_b);
+            assert(atomic_load(&motion_asides)==2 && !atomic_load(&motion_held));
+            assert(atomic_load(&motion_need)==asset_size+RESERVE);     /* ...and for this pack, from its header */
+            atomic_store(&motion_frees,false);   /* stepping aside wouldn't make the room: the clip plays on */
+            upload(asset_a);assert(commit());drop_and_select();worker_state_t again={1,0};worker_step(&again);live_is(asset_a);
+            assert(atomic_load(&motion_asides)==2);
         } else if(!strcmp(which,"bounds_expiry")) {
-            assert(begin(asset_size,key_a));assert(muse_pixel_avatar_console("pixel.chunk=1:YWJj"));assert(!s_upload_offset);
+            assert(begin(asset_size,key_a,false));assert(muse_pixel_avatar_console("pixel.chunk=1:YWJj"));assert(!s_upload_offset);
             atomic_store(&clock_us,31000000);expire_upload();assert(!s_upload);disk_is(asset_a);
-            assert(begin(asset_size,key_a));muse_pixel_avatar_source_changed();expire_upload();assert(!s_upload);
+            assert(begin(asset_size,key_a,false));muse_pixel_avatar_source_changed();expire_upload();assert(!s_upload);
         } else if(!strcmp(which,"export_key")) {
             atomic_store(&canonical,&image_a);arm(H_KEY);pthread_t t;assert(!pthread_create(&t,NULL,export_job,NULL));wait_hit(H_KEY);
             muse_pixel_avatar_identity(key_b);atomic_store(&canonical,&image_b);unblock();assert(!pthread_join(t,NULL));assert(!atomic_load(&export_headers) && !atomic_load(&export_ends));
@@ -777,8 +912,8 @@ class PixelBackend(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.stage = Path(cls.tmp.name)
         (cls.stage / 'fakes.h').write_text(FAKES)
-        for name in ('muse_state.h', 'muse_settings.h', 'muse_voice.h', 'config_store.h',
-                     'esp_heap_caps.h', 'esp_timer.h', 'mbedtls/md.h', 'mbedtls/base64.h',
+        for name in ('muse_state.h', 'muse_settings.h', 'muse_voice.h', 'config_store.h', 'muse_avatar_motion.h',
+                     'esp_heap_caps.h', 'esp_timer.h', 'secure_random.h', 'mbedtls/md.h', 'mbedtls/base64.h', 'mbedtls/platform_util.h',
                      'freertos/FreeRTOS.h', 'freertos/task.h', 'freertos/semphr.h',
                      'freertos/idf_additions.h'):
             path = cls.stage / name
@@ -789,6 +924,8 @@ class PixelBackend(unittest.TestCase):
         source = (ROOT / 'main/pixel_avatar.c').read_text()
         source = source.replace('"/files/.muse-avatar-v1/pixel.dat"', '"' + str(cls.stage / 'pixel.dat') + '"')
         source = source.replace('"/files/.muse-avatar-v1/pixel.tmp"', '"' + str(cls.stage / 'pixel.tmp') + '"')
+        source = source.replace('"/files/.muse-avatar-v1/pixel-local.dat"', '"' + str(cls.stage / 'pixel-local.dat') + '"')
+        source = source.replace('"/files/.muse-avatar-v1/pixel-local.tmp"', '"' + str(cls.stage / 'pixel-local.tmp') + '"')
         source = source.replace('mkdir("/files/.muse-avatar-v1",0700);', '')
         (cls.stage / 'backend.c').write_text(source)
         (cls.stage / 'test.c').write_text(HARNESS)
@@ -810,6 +947,14 @@ class PixelBackend(unittest.TestCase):
         struct.pack_into('<I', candidate, 60, zlib.crc32(candidate[:60]))
         (cls.stage / 'a.msp').write_bytes(original)
         (cls.stage / 'b.msp').write_bytes(candidate)
+        key = bytes(range(32)).hex()
+        action_images = {}
+        for name, color in (('idle', (255, 0, 0, 255)), ('speaking', (0, 0, 255, 255))):
+            with Image.new('RGBA', (16, 16), color) as image:
+                action_images[name] = [encode(image)]
+        animation = compile_actions(action_images, profile=32, colors=2, source_key=key).pack
+        (cls.stage / 'c.msp').write_bytes(animation)
+        (cls.stage / 'd.msp').write_bytes(animation)
         cls.executables = {}
         for snapshot in (0, 1):
             cls.build(snapshot, '#define CONFIG_MUSE_AVATAR_SYNC 1\n#define CONFIG_MUSE_PIXEL_AVATAR 1\n'
@@ -841,14 +986,14 @@ class PixelBackend(unittest.TestCase):
         cls.executables[name] = exe
 
     def setUp(self):
-        for name in ('pixel.dat', 'pixel.tmp'):
+        for name in ('pixel.dat', 'pixel.tmp', 'pixel-local.dat', 'pixel-local.tmp'):
             (self.stage / name).unlink(missing_ok=True)
 
-    def run_case(self, case, *, snapshot=1, prepare=False):
+    def run_case(self, case, *, snapshot=1, prepare=False, assets=('a.msp', 'b.msp')):
         if prepare:
             self.run_case('prepare', snapshot=snapshot)
         result = subprocess.run(
-            [str(self.executables[snapshot]), case, str(self.stage / 'a.msp'), str(self.stage / 'b.msp')],
+            [str(self.executables[snapshot]), case, str(self.stage / assets[0]), str(self.stage / assets[1])],
             capture_output=True, text=True, timeout=30,
             env={**os.environ, 'ASAN_OPTIONS': ASAN_OPTIONS,
                  'UBSAN_OPTIONS': 'halt_on_error=1'},
@@ -858,6 +1003,24 @@ class PixelBackend(unittest.TestCase):
 
     def test_offline_cold_boot_retries_mount_and_allocations(self):
         self.run_case('offline', prepare=True)
+
+    def test_local_pack_offline_rotation_validation_and_pairing_change(self):
+        self.run_case('local_pairing')
+
+    def test_local_pack_source_works_without_avatar_sync(self):
+        self.run_case('local_pairing', snapshot='face-psram')
+
+    def test_local_source_keeps_the_pixel_style_through_a_restart(self):
+        for snapshot in (1, 'face-psram'):
+            with self.subTest(snapshot=snapshot):
+                self.setUp()
+                self.run_case('local_no_enable', snapshot=snapshot)
+
+    def test_clear_removes_the_shown_local_pack_and_fences_its_installs(self):
+        self.run_case('local_clear')
+
+    def test_a_shown_local_pack_lets_the_worker_park(self):
+        self.run_case('local_parks', snapshot='face-psram')
 
     def test_initial_task_creation_failure_retries_without_cloud_callback(self):
         self.run_case('start_retry', prepare=True)
@@ -932,6 +1095,9 @@ class PixelBackend(unittest.TestCase):
     def test_a_pack_read_error_is_retried_not_taken_for_no_pack(self):
         self.run_case('read_error_retries', snapshot='face-psram')
 
+    def test_a_playing_clip_steps_aside_for_a_pack_upload_or_load_only_when_that_makes_room(self):
+        self.run_case('clip_steps_aside')
+
     def test_a_refresh_token_rotation_keeps_the_installed_pack(self):
         self.run_case('erased_face_restart_a', snapshot='face-psram')   # the face's pack installed and shown
         self.run_case('token_rotated_restart', snapshot='face-psram')   # a new process: rotated token, files kept
@@ -990,6 +1156,9 @@ class PixelBackend(unittest.TestCase):
         for snapshot in (0, 1):
             with self.subTest(snapshot=snapshot):
                 self.run_case('diagnostic', snapshot=snapshot)
+
+    def test_v2_pack_uses_existing_source_bound_storage_transaction(self):
+        self.run_case('version2_install', assets=('c.msp', 'd.msp'))
 
 
 if __name__ == '__main__':

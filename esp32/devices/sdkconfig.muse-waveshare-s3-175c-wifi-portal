@@ -1,0 +1,2 @@
+# Optional phone setup for muse-waveshare-s3-175c.
+CONFIG_MUSE_WIFI_PORTAL=y

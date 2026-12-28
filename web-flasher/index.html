@@ -95,7 +95,9 @@ limitations under the License.
     }
     .checkbox { display: flex; gap: 0.5rem; align-items: center; font-size: 0.875rem; color: var(--muted); margin-top: 0.75rem; }
     .status { margin: 0.75rem 0 0; font-size: 0.9rem; }
-    .status:empty, .warning:empty, [hidden] { display: none; }
+    .warning:empty, [hidden] { display: none; }
+    /* Not display: none: a live region should already be rendered when its first text arrives. */
+    .status:empty { margin: 0; }
     .status.ok { color: var(--ok); }
     .status.error { color: var(--error); }
 
@@ -111,6 +113,7 @@ limitations under the License.
       border: 1px solid var(--line); border-radius: 8px; padding: 0.35rem 0.5rem;
     }
     .settings-grid output { min-width: 3.5rem; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+    .settings-grid [hidden] { display: none; }
     fieldset.bare { border: 0; padding: 0; margin: 0; min-width: 0; }
     .button-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
     .device-line { margin: 0.75rem 0 0; font-size: 0.9rem; }
@@ -152,12 +155,14 @@ limitations under the License.
       <div class="lang" role="group" aria-label="Language" data-i18n-label="lang.label">
         <button type="button" data-lang="en" lang="en" aria-pressed="true">EN</button>
         <button type="button" data-lang="ja" lang="ja" aria-pressed="false">日本語</button>
+        <button type="button" data-lang="pt-BR" lang="pt-BR" aria-pressed="false">PT</button>
       </div>
     </header>
     <p class="lede" data-i18n="page.lede">Flash the open source Muse Gadget firmware onto your ESP32 board, straight from Chrome or Edge on a desktop computer.</p>
     <noscript>
       <p class="warning" lang="en">The web flasher needs JavaScript. Turn it on and use Chrome or Edge on a desktop computer.</p>
       <p class="warning" lang="ja">このWebフラッシャーにはJavaScriptが必要です。JavaScriptを有効にし、PCのChromeまたはEdgeをご利用ください。</p>
+      <p class="warning" lang="pt-BR">O gravador web precisa de JavaScript. Ative-o e use o Chrome ou o Edge no computador.</p>
     </noscript>
 
     <section class="card step" id="step-token">
@@ -174,7 +179,7 @@ limitations under the License.
         <p><span data-i18n="token.intro.before">A gadget needs your SDK token to pair. Get it from </span><a href="https://gadgets.muse.ai/settings/sdk-tokens">gadgets.muse.ai</a><span data-i18n="token.intro.after"> (Account &gt; SDK tokens). It's sent to the gadget over USB after installing, and the gadget keeps it through updates.</span></p>
         <label class="field" for="token" data-i18n="token.label">SDK token</label>
         <input id="token" type="password" placeholder="mgst_…" autocomplete="off" spellcheck="false">
-        <p id="token-check" class="status"></p>
+        <p id="token-check" class="status" role="status"></p>
       </div>
       <div class="remember">
         <div class="remember-row">
@@ -199,6 +204,16 @@ limitations under the License.
           <input type="checkbox" id="all-ports"> <span data-i18n="install.allPorts">Show all serial ports, not just this board's USB device</span>
         </label>
         <p id="token-warning" class="warning" hidden data-i18n="install.noToken">You haven't entered your SDK token yet. You can install without it, but the gadget can't pair until it has one.</p>
+        <div id="backup-panel" hidden>
+          <label class="checkbox"><input type="checkbox" id="backup-opt">
+            <span data-i18n="backup.label">Back up flash before installing</span>
+          </label>
+          <div id="backup-choice" hidden>
+            <p class="note" data-i18n="backup.note">Choose a private folder outside synced folders. The backup goes into a new file there; no file already in it is replaced. It may contain passwords, pairing keys and recordings. Two full reads can take several minutes. Restore requires separate tools.</p>
+            <button class="button" id="backup-pick" type="button" data-i18n="backup.pick">Choose folder</button>
+            <p id="backup-status" class="status" role="status"></p>
+          </div>
+        </div>
         <div class="install-row">
           <esp-web-install-button id="install">
             <button slot="activate" class="button" id="install-activate" data-i18n="install.button" disabled>Connect &amp; install</button>
@@ -208,7 +223,8 @@ limitations under the License.
         </div>
         <p class="note" data-i18n="install.note">Keep this tab in front while installing. Updating keeps your pairing, Wi-Fi settings and token. Once the firmware is written, the page checks the version the gadget runs, sends your token and says Done; then you set the gadget up in the Muse app.</p>
         <p class="note" data-i18n="install.dialogLanguage"></p>
-        <p id="install-status" class="status"></p>
+        <p class="note" id="install-dialog-failed" hidden data-i18n="install.dialogFailed">The installer couldn't load, so this page can't install. Reload the page to try again.</p>
+        <p id="install-status" class="status" role="status"></p>
         <p id="settings-holds-port" class="note" hidden data-i18n="install.holdsPort">Device settings below is connected to a gadget. Disconnect it there to install.</p>
         <div class="log-row">
           <button id="save-log" class="button secondary" data-i18n="log.save">Save log</button>
@@ -221,47 +237,53 @@ limitations under the License.
       <summary data-i18n="already.summary">Already installed? Send your token or check the version</summary>
       <p class="note" data-i18n="already.note">For a gadget running firmware from this page. Pick its port when asked.</p>
       <div class="button-row">
-        <button id="send-token" class="button secondary" data-i18n="already.send">Send token to gadget</button>
-        <button id="check-version" class="button secondary" data-i18n="already.checkVersion">Check version</button>
+        <button id="send-token" class="button secondary" data-i18n="already.send" disabled>Send token to gadget</button>
+        <button id="check-version" class="button secondary" data-i18n="already.checkVersion" disabled>Check version</button>
       </div>
+      <p class="note" id="token-unsupported" hidden data-i18n="install.unsupported">Your browser doesn't support Web Serial. Use Chrome or Edge on a desktop computer.</p>
       <p class="note" id="settings-holds-token" hidden data-i18n="already.holds">Disconnect Device settings below first.</p>
-      <p id="token-status" class="status"></p>
+      <p id="token-status" class="status" role="status"></p>
     </details>
 
     <details class="card" id="settings">
       <summary data-i18n="settings.summary">Device settings</summary>
-      <p class="note" data-i18n="settings.intro">Read a gadget's screen and sound settings over USB and change them. For boards with the Muse screen UI, running firmware from this page. Pick its port when asked. Nothing else on the gadget changes.</p>
+      <p class="note" data-i18n="settings.intro">Read a gadget's settings over USB and change them: screen and sound on boards with the Muse screen UI, and the "Hey Muse" wake word on boards that have one, running firmware from this page. Pick its port when asked. Nothing else on the gadget changes.</p>
       <div class="button-row">
-        <button id="settings-connect" class="button secondary" data-i18n="settings.connect">Connect to gadget</button>
+        <button id="settings-connect" class="button secondary" data-i18n="settings.connect" disabled>Connect to gadget</button>
         <button id="settings-reload" class="button secondary" hidden data-i18n="settings.reload">Reload</button>
       </div>
+      <p class="note" id="settings-unsupported" hidden data-i18n="install.unsupported">Your browser doesn't support Web Serial. Use Chrome or Edge on a desktop computer.</p>
       <p id="settings-device" class="device-line" hidden></p>
       <form id="settings-form" hidden>
         <fieldset id="settings-fields" class="bare">
           <div class="settings-grid">
-            <label for="set-brightness" data-i18n="setting.brightness">Brightness</label>
-            <div class="control">
+            <label id="label-brightness" for="set-brightness" data-i18n="setting.brightness">Brightness</label>
+            <div id="control-brightness" class="control">
               <input id="set-brightness" type="range" min="10" max="100" step="1">
               <output id="out-brightness" for="set-brightness"></output>
             </div>
-            <label for="set-sleep" data-i18n="setting.sleep">Screen sleep</label>
-            <div class="control">
+            <label id="label-sleep" for="set-sleep" data-i18n="setting.sleep">Screen sleep</label>
+            <div id="control-sleep" class="control">
               <input id="set-sleep" type="number" min="0" max="3600" step="1" inputmode="numeric" required>
               <span class="note" data-i18n="setting.sleepUnit">seconds; 0 keeps it on</span>
             </div>
-            <label for="set-volume" data-i18n="setting.volume">Speaker volume</label>
-            <div class="control">
+            <label id="label-volume" for="set-volume" data-i18n="setting.volume">Speaker volume</label>
+            <div id="control-volume" class="control">
               <input id="set-volume" type="range" min="0" max="100" step="1">
               <output id="out-volume" for="set-volume"></output>
             </div>
-            <label for="set-speaker" data-i18n="setting.speaker">Speaker</label>
-            <div class="control">
+            <label id="label-speaker" for="set-speaker" data-i18n="setting.speaker">Speaker</label>
+            <div id="control-speaker" class="control">
               <input id="set-speaker" type="checkbox"> <span class="note" data-i18n="setting.speakerOn">On</span>
             </div>
-            <label for="set-mic_gain" data-i18n="setting.mic_gain">Microphone gain</label>
-            <div class="control">
+            <label id="label-mic_gain" for="set-mic_gain" data-i18n="setting.mic_gain">Microphone gain</label>
+            <div id="control-mic_gain" class="control">
               <input id="set-mic_gain" type="range" min="0" max="36" step="1">
               <output id="out-mic_gain" for="set-mic_gain"></output>
+            </div>
+            <label id="label-wake_word" for="set-wake_word" data-i18n="setting.wake_word">Wake word</label>
+            <div id="control-wake_word" class="control">
+              <input id="set-wake_word" type="checkbox"> <span class="note" data-i18n="setting.wake_wordOn">Listen for "Hey Muse"</span>
             </div>
           </div>
         </fieldset>
@@ -270,7 +292,7 @@ limitations under the License.
           <span id="settings-changes" class="note"></span>
         </div>
       </form>
-      <p id="settings-status" class="status"></p>
+      <p id="settings-status" class="status" role="status"></p>
       <details class="fields" id="settings-all" hidden>
         <summary data-i18n="settings.all">Everything the gadget reports</summary>
         <table class="status-table"><tbody id="settings-rows"></tbody></table>
@@ -278,7 +300,7 @@ limitations under the License.
     </details>
 
     <footer class="note">
-      <span data-i18n="footer.boot.before">Board not showing up? Some boards need you to hold </span><strong>BOOT</strong><span data-i18n="footer.boot.after"> while plugging in USB.</span><span data-i18n="footer.built.before"> Built from </span><a id="commit" href="https://github.com/facebookincubator/muse-gadget-sdk">main</a><span data-i18n="footer.built.after">.</span>
+      <span data-i18n="footer.boot.before">Board not showing up? Some boards need you to hold </span><strong>BOOT</strong><span data-i18n="footer.boot.after"> while plugging in USB.</span><span data-i18n="footer.built.before"> Built from </span><a id="commit" href="https://github.com/meta/muse-gadget-sdk">main</a><span data-i18n="footer.built.after">.</span>
     </footer>
   </main>
 </body>
