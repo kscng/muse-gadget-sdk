@@ -241,7 +241,9 @@ async def read_ndjson(stream, *, max_line_bytes: int = MAX_LINE_BYTES):
             if newline >= 0:
                 if pending.strip():
                     try:
-                        record = json.loads(pending)
+                        # json.loads(bytes) also accepts UTF-16/32 and surrogate
+                        # encodings. Decode explicitly, retaining UTF-8 BOM tolerance.
+                        record = json.loads(pending.decode("utf-8-sig"))
                     except (ValueError, UnicodeError, RecursionError) as exc:
                         raise ValueError("invalid NDJSON record") from exc
                     if not isinstance(record, dict):

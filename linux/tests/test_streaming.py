@@ -191,3 +191,27 @@ def test_disconnect_fails_stream_reader_and_cleans_requests():
                 await asyncio.wait_for(reader, 1)
             assert not session._requests
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("raw", ['{"x":1}\n'.encode("utf-16-be"), b'{"x":"\xed\xa0\x80"}\n'])
+def test_ndjson_rejects_non_utf8_even_if_json_decoder_accepts_it(raw):
+    async def data():
+        yield raw
+
+    async def scenario():
+        with pytest.raises(ValueError, match="invalid NDJSON"):
+            async for _ in read_ndjson(data()):
+                pass
+
+    asyncio.run(scenario())
+
+
+def test_ndjson_accepts_fragmented_utf8_and_existing_bom_compatibility():
+    async def data():
+        for byte in '\ufeff{"x":"日本語"}\r\n'.encode("utf-8"):
+            yield bytes([byte])
+
+    async def scenario():
+        assert [record async for record in read_ndjson(data())] == [{"x": "日本語"}]
+
+    asyncio.run(scenario())
