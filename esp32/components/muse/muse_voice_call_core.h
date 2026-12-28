@@ -508,7 +508,7 @@ typedef struct {
     muse_vc_limits_t limits;
     char call_id[MUSE_VC_CALL_ID_MAX];
     char session_id[MUSE_VC_ID_MAX];
-    char thread_id[MUSE_VC_ID_MAX];
+    char thread_id[MUSE_VC_ID_MAX];   /* the one asked for at admission, else the readiness's */
     int64_t start_us, head_us, live_us, activity_us, end_us;
     int64_t end_call_at_us, half_closed_at_us;
     int http_status;
@@ -536,8 +536,12 @@ typedef struct {
 
 /* turns: storage for the turn table, kept for the call's lifetime. */
 void muse_vc_call_init(muse_vc_call_t *c, const muse_vc_limits_t *limits, muse_vc_turns_t *turns);
-/* A new call: the admission record went out with the media request. */
-void muse_vc_call_begin(muse_vc_call_t *c, const char *call_id, int64_t now_us);
+/* A new call: the admission record went out with the media request. thread_id
+ * is the Muse thread the record asked to join ("" or NULL: none). A call that
+ * asked for one goes live only on a readiness naming that exact thread, and
+ * names it in its end-call from the start; one that didn't takes the thread
+ * the readiness names, if any. */
+void muse_vc_call_begin(muse_vc_call_t *c, const char *call_id, const char *thread_id, int64_t now_us);
 uint32_t muse_vc_call_head(muse_vc_call_t *c, int status, int64_t now_us);
 uint32_t muse_vc_call_event(muse_vc_call_t *c, const muse_vc_event_t *ev, int64_t now_us);
 /* Whether ev ends the caller's speech on `item`: its speech stop or suppression, or a turn for it; for unnamed speech
@@ -568,6 +572,11 @@ uint32_t muse_vc_call_poll(muse_vc_call_t *c, int64_t now_us);
  * addressed to it, such as a call's opening sentences (#344). Without a
  * screen it adds "screen":false; with one it leaves the key out. */
 bool muse_vc_admission(const char *call_id, const char *device_id, bool greeting, bool screen, char *out, size_t cap);
+/* As muse_vc_admission, with an optional Muse thread id (Settings > Chat side
+ * chat): when thread_id is non-empty it adds "thread_id"; when NULL or empty
+ * the key is omitted and the call joins the main chat. */
+bool muse_vc_admission_for_thread(const char *call_id, const char *device_id, const char *thread_id, bool greeting,
+                                  bool screen, char *out, size_t cap);
 /* The kind of Muse client the admission record names, and the caller's IANA
  * time zone, for a platform whose calls join as another kind of client. Both
  * unset by default: the record names no kind and no zone, as above. Set them once,

@@ -17,8 +17,9 @@
 /* Settings > Chat's side chats in the voice session (muse_chat_session.cpp, sliced into side_chat.inc by
  * test_muse_side_chat.py): the stream table, open_stream(), disconnect(), the side-chat subscription, turn_start(),
  * turn_begin(), open_note(), send_chat(), text_begin(), the ack, the inbound dispatch with on_http_error() and emit(),
- * against a fake Noise session, a fake Muse and a fake settings store that tells a store made on the session's own
- * task (its stack is in PSRAM) from one handed off. One mode per argument. */
+ * and a live call's thread (muse_session_call_thread_live()), against a fake Noise session, a fake Muse and a fake
+ * settings store that tells a store made on the session's own task (its stack is in PSRAM) from one handed off. One
+ * mode per argument. */
 
 #include <cassert>
 #include <cstdarg>
@@ -547,6 +548,29 @@ static void made_by_its_first_note()
     CHECK(s_options_cleared == 1);                      /* the main chat's question can't be answered from here */
 }
 
+/* A side chat Muse hasn't made, then a live call to it (Settings > Chat's chat, its admission's thread_id), whose
+ * readiness names it: Muse has made it, so once the call is over the subscription follows it, on the same connection.
+ * A call live on another chat makes nothing. */
+static void made_by_a_call()
+{
+    choose("call-side");
+    CHECK(ensure_connected());
+    CHECK(respond(s_conn.sub_id, 404, "{\"detail\":\"Not found\"}"));
+    CHECK(s_connected && followed() == "{}");
+    int connects = s_connects;
+    s_call = true;
+    muse_session_call_thread_live("other-side");
+    s_call = false;
+    CHECK(idle_pass() && followed() == "{}");           /* still not made */
+    int subs = subscriptions();
+    s_call = true;
+    muse_session_call_thread_live("call-side");
+    CHECK(idle_pass() && followed() == "{}" && subscriptions() == subs);   /* not under the call */
+    s_call = false;
+    CHECK(idle_pass() && followed() == side_body("call-side") && subscriptions() == subs + 1);
+    CHECK(s_connects == connects);
+}
+
 /* Typed turns (the console's) the same: a chat chosen during one is the next one's, and followed there. */
 static void typed_turns()
 {
@@ -574,6 +598,7 @@ int main(int argc, char **argv)
     case 3: ack_then_resubscribe_fails(); break;
     case 4: made_by_its_first_note(); break;
     case 5: typed_turns(); break;
+    case 6: made_by_a_call(); break;
     default: CHECK(!"no such mode");
     }
     puts("ok");

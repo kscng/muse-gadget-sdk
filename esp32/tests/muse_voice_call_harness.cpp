@@ -167,6 +167,20 @@ const char *muse_voice_call_device_id(void)
     return "gadget-00a1b2";
 }
 
+/* Settings > Chat's side chat (HARNESS_THREAD_ID; unset, the main chat), and the thread the session last heard a call
+ * is live on. */
+void muse_session_call_thread_id(char *out, size_t cap)
+{
+    const char *t = getenv("HARNESS_THREAD_ID");
+    strlcpy(out, t ? t : "", cap);
+}
+
+static std::string s_thread_live;
+void muse_session_call_thread_live(const char *thread_id)
+{
+    s_thread_live = thread_id;
+}
+
 /* The per-call hooks (MUSE_REALTIME_VOICE_CALL_HOOKS), as a firmware would define them: HARNESS_GREETING=1 asks
  * for the greeting, HARNESS_IDLE_S / HARNESS_MAX_S set the call's limits; unset, the settings. */
 #ifndef MUSE_VC_CALL_HOOKS_ELSEWHERE   /* (test_muse_voice_call links a firmware's from an archive of their own instead) */
@@ -1429,6 +1443,77 @@ static void pre_ready_identity(void)
     answer_end(end_call_id());
     poll();
     expect_event(MUSE_VOICE_CALL_EV_ENDED, text);
+}
+
+static void thread_identity(void)
+{
+    /* A call placed in a side chat (the admission's thread_id) goes live only on a readiness naming that chat: one
+     * naming another chat (SESSION_EVENT's, ...0002) or none fails the call, with nothing played and no mic sent, and
+     * its end-call names the chat it asked for. The one naming it goes live, and the session hears the call is on
+     * it (a side chat Muse hadn't made, it has now). */
+    const char *asked = "00000000-0000-4000-8000-000000000003";
+    setenv("HARNESS_THREAD_ID", asked, 1);
+    char text[96];
+    for (int variant = 0; variant < 2; variant++) {
+        s_ops.clear();
+        s_thread_live.clear();
+        muse_voice_call_start();
+        poll();
+        int64_t id = media_id();
+        assert(id && is_open(id));
+        for (const op_t &o : s_ops) {
+            if (o.op == "media") {   /* the admission asks for the side chat */
+                assert(o.body.find(std::string("\"thread_id\":\"") + asked + "\"") != std::string::npos);
+            }
+        }
+        head(id, 200);
+        char ev[512];
+        snprintf(ev, sizeof(ev), SESSION_EVENT, call_id_of(id).c_str());
+        std::string readiness = ev;
+        if (variant == 1) {   /* no thread named */
+            size_t at = readiness.find(",\"thread_id\"");
+            readiness.erase(at, readiness.find(',', at + 1) - at);
+        }
+        line(id, readiness);
+        line(id, cavd(9000));
+        mic(3200);
+        poll(20, 10000);
+        for (const op_t &o : s_ops) {
+            assert(!(o.op == "send" && o.body.find("input_audio_buffer.append") != std::string::npos));
+        }
+        assert(read_all() == 0);
+        assert(count("reset", id) == 1 && count("end_call") == 1);
+        for (const op_t &o : s_ops) {
+            if (o.op == "end_call") {
+                assert(o.body.find(std::string("\"thread_id\":\"") + asked + "\"") != std::string::npos);
+            }
+        }
+        answer_end(end_call_id());
+        poll();
+        expect_event(MUSE_VOICE_CALL_EV_ENDED, text);   /* no READY before it */
+        assert(!strcmp(text, "CALL FAILED") && s_thread_live.empty() && !muse_voice_call_busy());
+    }
+    /* Asked for the chat the readiness names: live, the mic goes up, and the end-call names it. */
+    const char *named = "00000000-0000-4000-8000-000000000002";
+    setenv("HARNESS_THREAD_ID", named, 1);
+    s_ops.clear();
+    int64_t id = live_call();
+    assert(s_thread_live == named);
+    mic(16000);
+    for (int i = 0; i < 100; i++) {
+        poll(1, 10000);
+    }
+    assert(count("send", id) == 25);
+    muse_voice_call_end();
+    serve_ending(id);
+    expect_event(MUSE_VOICE_CALL_EV_ENDED, text);
+    assert(count("end_call") == 1);
+    for (const op_t &o : s_ops) {
+        if (o.op == "end_call") {
+            assert(o.body.find(std::string("\"thread_id\":\"") + named + "\"") != std::string::npos);
+        }
+    }
+    unsetenv("HARNESS_THREAD_ID");
 }
 
 static void mute_partial(void)
@@ -4514,7 +4599,8 @@ int main(int argc, char **argv)
                                     device_barge_in_hold_stale_stop, device_barge_in_hold_unnamed,
                                     ptt_input_suppressed, ptt_input_suppressed_other,
                                     hands_free_input_suppressed, ptt_gate_dropped, suppressed_turns,
-                                    suppressed_before_turn, ptt_stale_say_again, suppressed_flood_keeps_alias };
+                                    suppressed_before_turn, ptt_stale_say_again, suppressed_flood_keeps_alias,
+                                    thread_identity };
     int which = atoi(argv[1]);
     if (which < 0 || which >= (int)(sizeof(cases) / sizeof(cases[0]))) {
         return 2;

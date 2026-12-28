@@ -1062,9 +1062,10 @@ builds, the DevKitC-1 default included, don't have the option and don't change.
   spinner beside its head in a warm scheme; an avatar that ignores the field
   shows THINKING.
 - Nothing plays and the mic doesn't open until `hatch.voice.session` names this
-  call's exact `call_id` and a `session_id`; a missing or wrong one fails the
-  call. Before that, an `error` event fails it too; after, only `session_dead`
-  does.
+  call's exact `call_id` and a `session_id`, and, for a call to a side chat
+  (the admission's `thread_id`), that chat as its `thread_id`; a missing or
+  wrong one fails the call. Before that, an `error` event fails it too; after,
+  only `session_dead` does.
 - Caller and reply text go to captions only, never the log.
 - A `MUSE_PTT_CALL` input event (`muse_input.h`, of the current
   `muse_input_call_epoch()`) starts a hands-free call at once, whatever the

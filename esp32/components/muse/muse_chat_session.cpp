@@ -1297,8 +1297,9 @@ static bool resolve_vm(char *err, size_t err_cap)
 
 /* Settings > Chat's side chat. Muse makes a side chat on its first message,
  * and /chat/subscribe answers 404 for one it hasn't made yet: until a turn's
- * message to it is acknowledged the subscription follows the main chat
- * (s_side_missing), so the connection stays up, then moves to the side chat.
+ * message to it is acknowledged, or a call to it is live, the subscription
+ * follows the main chat (s_side_missing), so the connection stays up, then
+ * moves to the side chat.
  * The subscription follows a turn's own chat (s_turn.sid) from the turn's
  * start, and Settings > Chat's between turns: a chat chosen during a turn or
  * a call takes over once it's over, never under a reply on its way. */
@@ -1386,13 +1387,20 @@ static bool follow_chosen_chat(void)
     return follow_chat(sid);
 }
 
+/* Muse has side chat `sid` now (a turn's message to it was acknowledged, or a call is live on it): if it hadn't made
+ * it (s_side_missing), the subscription can follow it from here on. */
+static void side_chat_made(const char *sid)
+{
+    if (sid[0] && !strcmp(sid, s_side_missing)) {
+        s_side_missing[0] = '\0';
+    }
+}
+
 /* A turn's message was acknowledged: a side chat Muse hadn't made (s_side_missing) it has made now, so the
  * subscription moves there, before the reply. False: as follow_chat(). */
 static bool follow_made_side_chat(void)
 {
-    if (s_turn.sid[0] && !strcmp(s_turn.sid, s_side_missing)) {
-        s_side_missing[0] = '\0';
-    }
+    side_chat_made(s_turn.sid);
     return follow_chat(s_turn.sid);
 }
 
@@ -5171,6 +5179,17 @@ extern "C" void muse_chat_set_resting(bool resting)
 
 /* The call sizes its reply-buffer headroom by the largest frame body. */
 static_assert(SCRATCH <= MUSE_SESSION_FRAME_MAX, "inbound frames outgrew the call's reply headroom");
+
+extern "C" void muse_session_call_thread_id(char *out, size_t cap)
+{
+    muse_settings_chat_session(out, cap);
+}
+
+/* A call to a side chat Muse hadn't made makes it: once the call is over, follow_chosen_chat() follows it there. */
+extern "C" void muse_session_call_thread_live(const char *thread_id)
+{
+    side_chat_made(thread_id);
+}
 
 extern "C" int64_t muse_session_call_open(bool media, const char *path, const char *content_type, const char *body,
                                           bool end_body)

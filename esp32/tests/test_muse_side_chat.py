@@ -14,9 +14,9 @@
 
 """Settings > Chat's side chats, under ASan/UBSan. The voice session's half (muse_chat_session.cpp, sliced: the stream
 table, open_stream(), disconnect(), the side-chat subscription, turn_start(), turn_begin(), open_note(), send_chat(),
-text_begin(), the ack, the inbound dispatch, on_http_error() and emit()) against a fake Noise session and a fake Muse
-(tests/muse_side_chat_harness.cpp); and the settings store's (muse_settings.c, whole) against fake NVS and tasks
-(tests/muse_chat_settings_harness.c)."""
+text_begin(), the ack, the inbound dispatch, on_http_error(), emit() and a live call's thread) against a fake Noise
+session and a fake Muse (tests/muse_side_chat_harness.cpp); and the settings store's (muse_settings.c, whole) against
+fake NVS and tasks (tests/muse_chat_settings_harness.c)."""
 import os
 from pathlib import Path
 import shlex
@@ -63,6 +63,7 @@ def slices(source):
         between(source, 'static void on_chat_ack(stream_t *s)', '/* ---- Turn: speech ---- */'),
         between(source, '/* Splits NDJSON; calls fn for each complete line. */', '/* A device-auth close'),
         between(source, 'extern "C" bool muse_chat_new_side_chat(', '\n}\n', keep_end=True),
+        between(source, 'extern "C" void muse_session_call_thread_live(', '\n}\n', keep_end=True),
     ]
     return head, '\n'.join(body)
 
@@ -118,6 +119,9 @@ class SideChatSession(unittest.TestCase):
 
     def test_a_chat_chosen_during_a_typed_turn_is_the_next_ones(self):
         self.run_mode(5)
+
+    def test_a_side_chat_muse_hasnt_made_is_followed_once_a_call_to_it_is_over(self):
+        self.run_mode(6)
 
 
 class SideChatSettings(unittest.TestCase):

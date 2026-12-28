@@ -1048,7 +1048,7 @@ void muse_vc_call_init(muse_vc_call_t *c, const muse_vc_limits_t *limits, muse_v
     memset(turns, 0, sizeof(*turns));
 }
 
-void muse_vc_call_begin(muse_vc_call_t *c, const char *call_id, int64_t now_us)
+void muse_vc_call_begin(muse_vc_call_t *c, const char *call_id, const char *thread_id, int64_t now_us)
 {
     muse_vc_limits_t limits = c->limits;
     muse_vc_turns_t *turns = c->turns;
@@ -1057,6 +1057,7 @@ void muse_vc_call_begin(muse_vc_call_t *c, const char *call_id, int64_t now_us)
     c->turns = turns;
     memset(turns, 0, sizeof(*turns));
     snprintf(c->call_id, sizeof(c->call_id), "%s", call_id);
+    snprintf(c->thread_id, sizeof(c->thread_id), "%s", thread_id ? thread_id : "");
     c->state = MUSE_VC_OPENING;
     c->start_us = now_us;
     c->media_open = true;
@@ -1733,14 +1734,19 @@ uint32_t muse_vc_call_event(muse_vc_call_t *c, const muse_vc_event_t *ev, int64_
         }
         /* The readiness fence: this call's exact id and a session id, or the
          * call fails. A thread id is optional (the primary thread), but one
-         * that's there has to be whole. */
-        char id[MUSE_VC_CALL_ID_MAX];
+         * that's there has to be whole, and a call that asked for a thread
+         * (c->thread_id, from muse_vc_call_begin) needs that exact one named:
+         * another thread, or none, isn't the chat it was placed in. A failed
+         * fence keeps the thread asked for, for the end-call. */
+        char id[MUSE_VC_CALL_ID_MAX], session[MUSE_VC_ID_MAX], thread[MUSE_VC_ID_MAX] = "";
         if (!take_id(ev->call_id, id, sizeof(id)) || strcmp(id, c->call_id) != 0 ||
-            !take_id(ev->session_id, c->session_id, sizeof(c->session_id)) ||
-            (ev->thread_id.p && !take_id(ev->thread_id, c->thread_id, sizeof(c->thread_id)))) {
-            c->session_id[0] = c->thread_id[0] = '\0';
+            !take_id(ev->session_id, session, sizeof(session)) ||
+            (ev->thread_id.p && !take_id(ev->thread_id, thread, sizeof(thread))) ||
+            (c->thread_id[0] && strcmp(thread, c->thread_id) != 0)) {
             return muse_vc_call_hang_up(c, MUSE_VC_END_FAILED, now_us);
         }
+        snprintf(c->session_id, sizeof(c->session_id), "%s", session);
+        snprintf(c->thread_id, sizeof(c->thread_id), "%s", thread);
         c->state = MUSE_VC_LIVE;
         c->live_us = c->activity_us = now_us;
         return MUSE_VC_ACT_READY;
@@ -2024,21 +2030,32 @@ bool muse_vc_set_admission_kind(const char *kind, const char *timezone)
     return true;
 }
 
-bool muse_vc_admission(const char *call_id, const char *device_id, bool greeting, bool screen, char *out, size_t cap)
+bool muse_vc_admission_for_thread(const char *call_id, const char *device_id, const char *thread_id, bool greeting,
+                                  bool screen, char *out, size_t cap)
 {
     char id[MUSE_VC_CALL_ID_MAX * 6];
     char dev[MUSE_VC_ID_MAX * 6];
-    if (!muse_vc_json_escape(call_id, id, sizeof(id)) || !muse_vc_json_escape(device_id ? device_id : "", dev, sizeof(dev))) {
+    char thread[MUSE_VC_ID_MAX * 6];
+    if (!muse_vc_json_escape(call_id, id, sizeof(id)) ||
+        !muse_vc_json_escape(device_id ? device_id : "", dev, sizeof(dev)) ||
+        !muse_vc_json_escape(thread_id ? thread_id : "", thread, sizeof(thread))) {
         return false;
     }
     /* The kind and the zone hold only characters JSON needn't escape (muse_vc_set_admission_kind). */
     int n = snprintf(out, cap,
                      "{\"type\":\"hatch.voice.call.start\",\"call_id\":\"%s\",\"call_media_type\":\"audio\""
-                     "%s%s%s%s%s%s%s%s%s,\"proactive_greeting_enabled\":%s%s}\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s,\"proactive_greeting_enabled\":%s%s}\n",
                      id, s_adm_kind[0] ? ",\"device\":\"" : "", s_adm_kind, s_adm_kind[0] ? "\"" : "",
-                     dev[0] ? ",\"device_id\":\"" : "", dev, dev[0] ? "\"" : "", s_adm_tz[0] ? ",\"timezone\":\"" : "",
-                     s_adm_tz, s_adm_tz[0] ? "\"" : "", greeting ? "true" : "false", screen ? "" : ",\"screen\":false");
+                     dev[0] ? ",\"device_id\":\"" : "", dev, dev[0] ? "\"" : "",
+                     thread[0] ? ",\"thread_id\":\"" : "", thread, thread[0] ? "\"" : "",
+                     s_adm_tz[0] ? ",\"timezone\":\"" : "", s_adm_tz, s_adm_tz[0] ? "\"" : "",
+                     greeting ? "true" : "false", screen ? "" : ",\"screen\":false");
     return n > 0 && (size_t)n < cap;
+}
+
+bool muse_vc_admission(const char *call_id, const char *device_id, bool greeting, bool screen, char *out, size_t cap)
+{
+    return muse_vc_admission_for_thread(call_id, device_id, NULL, greeting, screen, out, cap);
 }
 
 static bool end_body(const char *call_id, const char *thread_id, int64_t started, int64_t ended_wall_ms, char *out,

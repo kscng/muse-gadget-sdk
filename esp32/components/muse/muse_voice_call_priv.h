@@ -41,6 +41,12 @@ void muse_session_call_reset(int64_t id);
 bool muse_session_call_connect(void);
 /* Any task: wakes the session task to look at the call's commands. */
 void muse_session_call_wake(void);
+/* The Muse thread the next call joins (Settings > Chat's side chat), "" for the main chat: from RAM (this task's stack
+ * is in PSRAM, which flash reads can't run on). */
+void muse_session_call_thread_id(char *out, size_t cap);
+/* The call is live on Muse's thread `thread_id` (its readiness named it): a side chat Muse hadn't made, it has now, so
+ * the chat's replies are followed there once the call is over. */
+void muse_session_call_thread_live(const char *thread_id);
 /* With CONFIG_MUSE_REALTIME_VOICE_CALL_REGISTER: registers the device on the call's connection for the start gen
  * (muse_call_register.h), once per start; true while the call should wait for the answer (bounded), false once it may
  * be placed (registered, refused, unanswered, or nothing to register). */

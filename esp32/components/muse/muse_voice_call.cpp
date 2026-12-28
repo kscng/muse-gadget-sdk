@@ -570,7 +570,8 @@ extern "C" __attribute__((weak)) size_t muse_voice_call_load(char *out, size_t c
  * any of its files (a default would satisfy the link, and hooks in a file nothing else needs would be left out). Off,
  * every call takes the settings and nothing asks for them. */
 
-/* Keeps the current call's record: its id from the start, its thread once known. */
+/* Keeps the current call's record: its id from the start, and its thread: the one it asked for from the start, else
+ * the readiness's once known. */
 static void saved_put(void)
 {
     char rec[MUSE_VC_SAVED_MAX];
@@ -788,6 +789,9 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
         /* Admitting this call ended any earlier one of the account's on Muse's side. */
         if (s_cleanup.active && !s_cleanup_id) {
             cleanup_drop("replaced by this call");
+        }
+        if (s_call.thread_id[0]) {
+            muse_session_call_thread_live(s_call.thread_id);   /* Muse has that chat now, if it hadn't */
         }
         muse_vc_uplink_init(&s_up);
         s_mic_len = s_mic_off = 0;
@@ -1509,18 +1513,21 @@ static bool begin_call(uint32_t gen)
     muse_vc_uuid(rnd, id);
     char admission[MUSE_VC_ADMISSION_MAX];
     const char *device = muse_voice_call_device_id();
+    char thread_id[MUSE_VC_ID_MAX] = "";
+    muse_session_call_thread_id(thread_id, sizeof(thread_id));
 #if CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS
     const bool greeting = muse_voice_call_greeting();
 #else
     const bool greeting = GREETING;
 #endif
-    if (!muse_vc_admission(id, device ? device : "", greeting, SCREEN, admission, sizeof(admission)) ||
+    if (!muse_vc_admission_for_thread(id, device ? device : "", thread_id, greeting, SCREEN, admission,
+                                      sizeof(admission)) ||
         strlcat(admission, MUSE_VC_CAPABILITY_OFFER, sizeof(admission)) >= sizeof(admission)) {
         emit(MUSE_VOICE_CALL_EV_ENDED, "CALL FAILED");
         return true;
     }
     int64_t now = now_us();
-    muse_vc_call_begin(&s_call, id, now);
+    muse_vc_call_begin(&s_call, id, thread_id, now);   /* the readiness has to name the thread asked for */
 #if CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS
     {   /* this call's limits: the firmware's, within the settings' ranges, else the settings */
         int idle_s = muse_voice_call_idle_s(), max_s = muse_voice_call_max_s();

@@ -76,7 +76,7 @@ id (`call_id`), `call_media_type` (`"audio"`) and
 | Field | Value |
 |---|---|
 | `device_id` | The node id the device registers with Link, when it has one. |
-| `thread_id` | The Muse thread the call joins, when the client names one (the Linux client's `--thread-id`); absent otherwise. |
+| `thread_id` | The Muse thread the call joins, when the client names one (the Linux client's `--thread-id`, or the ESP32's Settings > Chat side chat); absent otherwise. A call that names one goes live only once `hatch.voice.session` names that same `thread_id`; any other, or none, fails it. |
 | `device` | The kind of Muse client the call joins as: 1 to 31 lowercase letters, digits and hyphens (`[a-z0-9-]{1,31}`). Absent unless the platform sets one (ESP32: `muse_vc_set_admission_kind()`). |
 | `timezone` | The caller's IANA time zone, such as `America/Los_Angeles`: 1 to 63 letters, digits, `_`, `+`, `-` and `/`. Absent unless the platform sets one (either can be set without the other). |
 | `screen` | `false` from a device that draws on no screen; absent otherwise (nothing sends `true`). |
