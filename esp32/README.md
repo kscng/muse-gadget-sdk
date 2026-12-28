@@ -510,8 +510,9 @@ keyboard input, and can render scripted screenshots without a display server.
 On full-size LVGL displays at least 400 pixels wide, turning the speaker off
 shows replies in the original pixel caption font at twice its normal size
 (always on such boards without a speaker; not on boards with rim controls,
-such as the StopWatch). The text is centred beneath the smaller avatar;
-turning the speaker back on restores the compact captions. Live-call captions keep the latest whole words
+such as the StopWatch). The text is centred beneath the smaller avatar (a
+call's captions start just under it and fill downward); turning the speaker
+back on restores the compact captions. Live-call captions keep the latest whole words
 visible when the larger text fills the reading area.
 
 On PSRAM boards with the LVGL touchscreen UI, Muse's text-option questions

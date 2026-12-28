@@ -4793,7 +4793,15 @@ static void update_status(muse_mode_t mode, float now)
             if (height < 1) height = 1;
             lv_obj_set_height(lbl, height);
             lv_obj_set_style_transform_pivot_y(lbl, height / 2, 0);
-            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2);
+            /* In a call the subtitle is a rolling tail: anchor it just
+             * under the small avatar and let lines fill downward, instead
+             * of centring a short line low in the read box (and shifting
+             * the block up as lines are added). The text scales about its
+             * pivot, height / 2, so its top is that times the scale above
+             * the centre, whether the height is odd or even. */
+            int cy = muse_voice_in_call() ? s_read_top + l->scale * (height / 2)
+                                          : l->top + l->h / 2;
+            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, cy);
         }
 #if CONFIG_MUSE_SMALL_FULL_REPLY
         if (s_full_reply) {
