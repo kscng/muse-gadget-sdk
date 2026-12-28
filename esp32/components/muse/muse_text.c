@@ -114,6 +114,8 @@ static const struct {
     { 0x205F, " " },
     { 0x2060, "" },      /* word joiner */
     { 0x20AC, "EUR" },
+    { 0x2103, "oC" },    /* degree Celsius */
+    { 0x2109, "oF" },    /* degree Fahrenheit */
     { 0x2122, "TM" },
     { 0x2190, "<-" },    /* arrows */
     { 0x2191, "^" },
