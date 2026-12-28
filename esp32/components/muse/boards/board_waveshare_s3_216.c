@@ -303,6 +303,7 @@ static const muse_board_t s_board = {
     .name = "Waveshare ESP32-S3-Touch-AMOLED-2.16",
     .oled = true,   /* self-lit panel: Appearance defaults to Dark */
     .width = BSP_LCD_H_RES, .height = BSP_LCD_V_RES, .round = false, .touch = true, .diagonal_in = 2.16f,
+    .corner_px = 70,   /* the panel's visible corner radius (same 2.16" 480x480 CO5300 class as the ESP-Mosaico's 70): without it the mic ring is a square frame whose corners the panel clips into disconnected bars */
     .talk_button = "key", .aux_button = "boot",
     /* The buttons are on the top edge: BOOT, PWR, KEY3 from the left, seen from
      * the front. Icons sit between the edge and the ring, under KEY3 and BOOT. */
