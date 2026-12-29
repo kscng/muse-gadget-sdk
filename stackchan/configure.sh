@@ -28,9 +28,10 @@ chmod 600 "$S"
 sed -i '' -E '/^(# )?CONFIG_(GADGET_SDK_TOKEN|SPIRAM_MALLOC_ALWAYSINTERNAL|HOMEHUB_SETUP_TASKS_IN_PSRAM|MUSE_(STACKS_IN_PSRAM|AVATAR_SYNC|AVATAR_CROP|STATIC_BUFFERS_IN_PSRAM|CJK_FONT|STACKCHAN|CORES3_CAMERA|REMOTE|ELEVENLABS_API_KEY|ELEVENLABS_VOICE_ID|ELEVENLABS_GAIN_DB|ELEVENLABS_EMOTION|SCRIBE|MIC_BOOST)|HOMEHUB_(STACKCHAN_IR|IR_)|MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE)/d' "$S"
 {
   echo "CONFIG_GADGET_SDK_TOKEN=\"$TOKEN\""
-  # The head: servos, petting, gestures, and the hand-near trigger. The zero positions are per unit (see README).
+  # The head: servos, gestures and the hand-near trigger. The zero positions are per unit (see README).
   echo 'CONFIG_MUSE_STACKCHAN_HEAD=y'
   echo 'CONFIG_MUSE_STACKCHAN_PROX_DELTA=50'
+  echo 'CONFIG_MUSE_STACKCHAN_PETTING=n'       # the head's touch strip fired with nothing on it; y turns petting on
   echo 'CONFIG_MUSE_STACKCHAN_IDLE_GLANCE=n'   # idle means still; y brings back a look-around every 6-12 s
   echo 'CONFIG_MUSE_STACKCHAN_YAW_ZERO=461'
   echo 'CONFIG_MUSE_STACKCHAN_PITCH_ZERO=579'

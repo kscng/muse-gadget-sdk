@@ -20,12 +20,12 @@ can brick a board; the SDK's own warning applies.
 | **Emotions** | Muse opens a reply to the StackChan with one tag from a fixed list (`[excited] [playful] [peaceful] [amazed] [anxious] [frustrated] [scared] [tired] [curious] [angry] [sad] [laughs] [crying] [sighs] [clears throat] [mischievously]`). The tag is hidden on the screen, passed to ElevenLabs as an audio tag so the voice sounds that way, and picks a matching head gesture (bounce, shake, droop, tilt). Without a tag, the reply's tone picks one. Needs a standing instruction in Muse (below). |
 | **Hands-free listening** | A rising chirp, then recording, then a falling chirp. Stops about 1.4 s after you stop talking, judged against the room's own noise level. Started from the Wi-Fi trigger or the proximity sensor. |
 | **Hand near the screen** | The proximity sensor (LTR-553) wakes the device and starts listening. |
-| **Head movement** | Servos follow the conversation: a sway while thinking, nods while speaking, a shake on errors, a bounce when petted. Still when idle (`MUSE_STACKCHAN_IDLE_GLANCE=y` brings back the look-around), while you hold PWR and while the screen sleeps. |
+| **Head movement** | Servos follow the conversation: a sway while thinking, nods while speaking, a shake on errors, a bounce for a happy reply. Still when idle (`MUSE_STACKCHAN_IDLE_GLANCE=y` brings back the look-around), while you hold PWR and while the screen sleeps. |
 | **Head lights** | The 12 LEDs: blue while listening, purple while thinking, turquoise while speaking, off otherwise. Muse can set a colour (`stackchan.lights`). The blue replaces the SDK's red frame around the screen. |
 | **Avatar** | Settings → Avatar → My Muse shows your Muse's own avatar, cropped to the head and collar (`MUSE_AVATAR_CROP_PCT=100` shows all of it). A still picture; no animation clips. |
 | **Chinese captions** | GNU Unifont, so Cantonese characters show too. |
 | **Reply tone** | The first sentence of a reply picks a gesture: a question tilts, yes nods, no shakes, cheer bounces (English and Cantonese). |
-| **Petting** | Touching the head strip for 0.4 s wakes the screen and shows the hearts; a longer hold purrs. Shorter readings are ignored: the strip can fire by itself. |
+| **Petting** | Touching the head strip for 0.4 s wakes the screen and shows the hearts; a longer hold purrs. Shorter readings are ignored. **Off** as set by `configure.sh`: the strip fired by itself, 158 times in 40 minutes. |
 | **Camera** | One photo on request: the Muse command `camera.capture`, and `GET /photo` over Wi-Fi (full picture, for checking what it sees). A two-note beep warns that a photo is coming and a camera click marks the shot. For Muse, the photo is posted into the chat as an attached file (`stackchan_photo.jpg`), because Muse can open files but can't use a long block of base64 text from a tool result; the StackChan keeps the turn open to speak Muse's description. Nothing streams, and nothing is stored on the device. |
 | **Wi-Fi trigger** | A small HTTP server (token required): `POST /talk`, `/talk/down`, `/talk/up`, `GET /photo`, `GET /status`. |
 | **Long jobs** | A voice turn waits up to 15 minutes while Muse is still working, then speaks the answer. |
@@ -55,6 +55,7 @@ in `~/.stackchan/stackchan-remote-token.txt`. Then `stackchan.sh talk | toggle |
 | Setting | Default | Meaning |
 |---|---|---|
 | `MUSE_STACKCHAN_HEAD` | n | Servos, petting, gestures, hand-near trigger, head lights |
+| `MUSE_STACKCHAN_PETTING` | y (`configure.sh` sets n) | React to the head touch strip |
 | `MUSE_STACKCHAN_IDLE_GLANCE` | y (`configure.sh` sets n) | Look around while idle |
 | `MUSE_STACKCHAN_YAW_ZERO` / `_PITCH_ZERO` | 461 / 579 | Per-unit servo home positions |
 | `MUSE_STACKCHAN_PROX_DELTA` | 50 | Hand-near trigger, in sensor counts above the room (0 = off) |

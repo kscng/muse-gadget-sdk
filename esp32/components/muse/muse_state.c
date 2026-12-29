@@ -115,6 +115,7 @@ void muse_state_set_mode(muse_mode_t mode)
     s_mode_since_us = esp_timer_get_time();
     s_mode = mode;
     muse_perf_mode(mode);
+    ESP_LOGI("muse_state", "mode %d", (int)mode);
 }
 
 muse_mode_t muse_state_mode(float *secs_in_mode)

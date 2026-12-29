@@ -364,6 +364,7 @@ static bool line_talk_ok(void)
 
 void muse_input_press(muse_press_t src)
 {
+    ESP_LOGI("muse_input", "press: %s", src == MUSE_PRESS_PANEL ? "screen" : "key");
     if (s_press_hook) {
         s_press_hook(src);
     }
@@ -4166,6 +4167,7 @@ void muse_input_keep_lit(const char *why)
 
 void muse_input_remote_talk(bool down)
 {
+    ESP_LOGI(TAG, "remote talk %s", down ? "down" : "up");
     if (down) {
         muse_input_wake("remote");
         /* The start cue. A hand on the button needs none (and a beep there would land on the first words), but a

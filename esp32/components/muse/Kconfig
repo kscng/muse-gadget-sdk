@@ -1166,6 +1166,14 @@ endif
             around when idle. Within conservative angle limits. Off leaves
             the head alone.
 
+    config MUSE_STACKCHAN_PETTING
+        bool "StackChan reacts to the touch strip on its head"
+        depends on MUSE_STACKCHAN_HEAD
+        default y
+        help
+            Touching the strip wakes the screen and shows the hearts. Turn it
+            off if the strip reports touches with nothing on it.
+
     config MUSE_STACKCHAN_IDLE_GLANCE
         bool "StackChan looks around while idle"
         depends on MUSE_STACKCHAN_HEAD

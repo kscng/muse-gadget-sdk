@@ -20,7 +20,7 @@ described below, and in detail in [stackchan/README.md](stackchan/README.md). I 
   It stops about a second and a half after I stop talking, judged against the room's own noise, so a fan doesn't
   fool it.
 - **It moves.** The head sways while thinking, nods while speaking, and its gesture follows the reply: a question
-  tilts, "yes" nods, "no" shakes, good news bounces. Petting the top of its head makes it purr.
+  tilts, "yes" nods, "no" shakes, good news bounces. (Petting the top of its head works too, but I turned it off: the strip fired by itself.)
 - **It lights up.** Blue while listening, purple while thinking, turquoise while speaking, or a colour Muse picks.
 - **It looks like your Muse.** The screen shows your Muse's own avatar, cropped to the head.
 - **It has moods.** Muse starts each reply with an emotion tag (excited, sad, curious, laughs, sighs and so on).

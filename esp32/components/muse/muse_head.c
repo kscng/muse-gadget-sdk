@@ -319,7 +319,11 @@ static void body_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(5000));   /* the touch strip settles on its baseline first */
     for (;;) {
         uint8_t tv = 0;
+#if CONFIG_MUSE_STACKCHAN_PETTING
         bool touched = s_touch && touch_read(0x10, &tv) == ESP_OK && (tv & 0x3F) != 0;
+#else
+        bool touched = false;
+#endif
         int64_t now = esp_timer_get_time();
         if (touched && !was_touched) {
             touch_since = now;
